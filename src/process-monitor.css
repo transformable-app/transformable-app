@@ -1,0 +1,358 @@
+.process-monitor {
+  --monitor-live: #77bd8b;
+  --monitor-error: #f3a480;
+  --monitor-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+[data-theme=light] .process-monitor {
+  --monitor-live: #237447;
+  --monitor-error: #9c3a17;
+}
+
+.process-monitor-empty {
+  text-align: center;
+}
+
+.process-monitor-empty > svg {
+  color: var(--accent);
+}
+
+.process-monitor-overview {
+  flex: none;
+  padding: 26px clamp(14px, 2.6vw, 36px) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.process-monitor-top,
+.process-monitor-title,
+.process-monitor-controls,
+.process-monitor-toolbar,
+.process-monitor-pages {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.process-monitor-top,
+.process-monitor-toolbar {
+  justify-content: space-between;
+}
+
+.process-monitor-title h1 {
+  font-size: 26px;
+  letter-spacing: -.035em;
+  margin: 0;
+}
+
+.process-monitor-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.process-monitor-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.process-monitor-status[data-status=Live] {
+  color: var(--monitor-live);
+}
+
+.process-monitor-status[data-status=Disconnected],
+.process-monitor-error {
+  color: var(--monitor-error);
+}
+
+.process-monitor-error {
+  background: var(--surface);
+  border-left: 2px solid currentColor;
+  padding: 9px 12px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.process-monitor-controls button {
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  padding: 7px 10px;
+  gap: 7px;
+  font-size: 13px;
+}
+
+.process-monitor-meters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(158px, 1fr);
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  margin-top: 19px;
+}
+
+.process-monitor-meter {
+  background: var(--surface);
+  padding: 12px clamp(9px, 1.3vw, 18px);
+  min-width: 0;
+}
+
+.process-monitor-meter h3 {
+  margin: 0 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.process-monitor-meter h3 svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.process-monitor-meter strong {
+  display: block;
+  font-size: clamp(15px, 1.65vw, 24px);
+  font-family: var(--monitor-mono);
+  letter-spacing: -.06em;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.process-monitor-meter small {
+  display: block;
+  color: var(--muted);
+  margin: 4px 0 9px;
+  font-size: 11px;
+}
+
+.process-monitor-track {
+  height: 4px;
+  border-radius: 4px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.process-monitor-track span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.process-monitor-load dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  gap: 7px;
+  font-family: var(--monitor-mono);
+}
+
+.process-monitor-load dl > div {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 8px;
+}
+
+.process-monitor-load dt,
+.process-monitor-meta,
+.process-monitor-toolbar > span,
+.process-monitor-pages > span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.process-monitor-load dd {
+  margin: 0;
+  font-size: clamp(11px, 1.1vw, 16px);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.process-monitor-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-content: center;
+  min-height: 36px;
+}
+
+.process-monitor-list {
+  flex: 1;
+  min-height: 177px;
+  display: flex;
+  flex-direction: column;
+}
+
+.process-monitor-toolbar,
+.process-monitor-pages {
+  padding: 8px clamp(14px, 2.6vw, 36px);
+}
+
+.process-monitor-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(320px, 70%);
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.process-monitor-toolbar label:focus-within {
+  outline: 2px solid var(--accent);
+}
+
+.process-monitor-toolbar label svg {
+  flex: none;
+}
+
+.process-monitor-toolbar input {
+  min-width: 0;
+  width: 100%;
+  padding: 7px 0;
+  border: 0;
+  outline: none;
+  background: none;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.process-monitor-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.process-monitor-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.process-monitor-scroll table {
+  min-width: 560px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-family: var(--monitor-mono);
+  font-size: 12px;
+}
+
+.process-monitor-scroll th {
+  padding: 0;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.process-monitor-scroll th button {
+  display: flex;
+  align-items: center;
+  justify-content: inherit;
+  gap: 4px;
+  padding: 9px 8px;
+  width: 100%;
+  white-space: nowrap;
+  color: inherit;
+}
+
+.process-monitor-scroll th button:focus-visible {
+  outline-offset: -3px;
+}
+
+.process-monitor-scroll th[aria-sort] {
+  color: var(--accent);
+}
+
+.process-monitor-scroll td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 7px 8px;
+}
+
+.process-monitor-scroll tbody tr:hover {
+  background: var(--hover);
+}
+
+.process-monitor-scroll :is(th:first-child button, td:first-child) {
+  padding-left: clamp(14px, 2.6vw, 36px);
+}
+
+.process-col-pid { width: clamp(66px, 8vw, 106px); }
+.process-col-user { width: clamp(72px, 9vw, 118px); }
+.process-col-state { width: 59px; }
+.process-col-cpu, .process-col-memory { width: 74px; }
+.process-col-rss { width: 99px; }
+
+.process-monitor-number {
+  text-align: right;
+}
+
+.process-monitor-scroll :is(.process-col-cpu, .process-col-memory, .process-col-rss) button {
+  justify-content: end;
+}
+
+.process-monitor-state {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  min-height: 18px;
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.process-monitor-state[data-state=R] { color: var(--monitor-live); }
+.process-monitor-state:is([data-state=D], [data-state=Z]) { color: var(--monitor-error); }
+.process-monitor-number[data-busy=true] { color: var(--accent); }
+
+.process-monitor-message {
+  padding: 12px clamp(14px, 2.6vw, 36px);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.process-monitor-pages {
+  justify-content: end;
+  border-top: 1px solid var(--line);
+}
+
+.process-monitor-pages .icon {
+  display: grid;
+  place-items: center;
+  padding: 3px;
+}
+
+@media (max-width: 920px) {
+  main > header .heading {
+    min-width: 0;
+  }
+
+  main > header .heading svg {
+    flex: none;
+  }
+
+  main > header .heading span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  main > header .tab {
+    white-space: nowrap;
+    font-size: 13px;
+    padding: 7px 6px;
+  }
+}

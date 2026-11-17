@@ -1,0 +1,1115 @@
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, MenuItem, safeStorage, session, shell } = require('electron');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { fileURLToPath, pathToFileURL } = require('node:url');
+const { profileArgs, remoteList, remotePath, ssh, readRemote, remoteMetadata, transferFile, withTemp } = require('./transport.cjs');
+const updates = require('./updates.cjs');
+const { updateScripts, suggestedScript, library, sourceLimit, rebootScript, scriptPreflight } = require('./scripts.cjs');
+const { checkScriptPreflight } = require('./script-preflight.cjs');
+const { reboot } = require('./reboot.cjs');
+const { chat, stopChat, listModels, defaultModel, normalizeModelBaseUrl } = require('./chat.cjs');
+const { signInDashboard, clearDashboardCookies } = require('./dashboard.cjs');
+const { startProcessMonitor } = require('./process-monitor.cjs');
+
+// Keep the existing state directory when changing the displayed app name.
+app.setPath('userData', app.getPath('userData'));
+app.setName('transformable.app');
+
+const defaultOrigin = 'https://api.transformable.app';
+const dashboard = { url: 'https://transformable.app/dashboard', partition: 'persist:transformable-dashboard' };
+const entry = path.resolve(__dirname, '../dist/index.html');
+const terminals = new Map();
+const pendingTerminalOutput = new Map();
+const terminalChecks = new Map([
+  ['failed-services', { name: 'Failed services', source: 'systemctl --failed --no-pager' }],
+  ['recent-warnings', { name: 'Recent warnings', source: 'journalctl -b -p warning -n 100 --no-pager' }]
+]);
+const transfers = new Map();
+const scriptReviews = new Map();
+let window, state, storage, token, owner, inventory = new Map(), activeBatch;
+let pendingRequests = 0;
+let loginPending = false;
+let disconnectPending = false;
+let processMonitor;
+let inventoryRefresh;
+let restoreLogin;
+let companyName = '';
+const publish = (type, data) => {
+  if (window && !window.isDestroyed()) window.webContents.send('desktop:event', { type, ...data });
+};
+function save() {
+  fs.writeFileSync(storage + '.tmp', JSON.stringify(state), { mode: 0o600 });
+  fs.renameSync(storage + '.tmp', storage);
+}
+function modelSettings() {
+  return { baseUrl: state.modelBaseUrl ?? '', defaultModelId: state.defaultModelId ?? '' };
+}
+function account() {
+  if (!owner) throw new Error('Connect transformable.app to load your servers.');
+  return state.accounts[owner] ??= { profiles: {}, runs: [] };
+}
+const isLocalId = id => String(id).startsWith('local:');
+function localInventory() {
+  return {
+    servers: Object.values(state.local.servers).map(({ item }) => item),
+    profiles: Object.fromEntries(Object.entries(state.local.servers).map(([id, { profile }]) => [id, publicProfile(profile)]))
+  };
+}
+function runHistory() {
+  const history = new Map(state.local.runs.map(run => [run.id, run]));
+  for (const run of owner ? account().runs : []) {
+    const local = history.get(run.id);
+    history.set(run.id, local ? { ...run, rows: [...local.rows, ...run.rows] } : run);
+  }
+  return [...history.values()].sort((a, b) => b.started - a.started);
+}
+function scripts(includeAccount = Boolean(owner)) {
+  return library(state.scripts, includeAccount ? account().scripts : undefined);
+}
+function scriptList() {
+  return scripts().map(script => {
+    const plan = scriptPreflight(script);
+    const preflight = plan && { mode: plan.mode, description: plan.description, defaultEnabled: plan.defaultEnabled };
+    return { ...script, preflight };
+  });
+}
+function retainScript(script, scope) {
+  scope.scripts ??= {};
+  if (Object.hasOwn(scope.scripts, script.id)) return;
+  writeScript(script, scope);
+}
+function writeScript(script, scope) {
+  scope.scripts ??= {};
+  const previous = scope.scripts[script.id];
+  scope.scripts[script.id] = script;
+  try { save(); }
+  catch (error) {
+    if (previous) scope.scripts[script.id] = previous;
+    else delete scope.scripts[script.id];
+    throw error;
+  }
+  publish('scripts', { scripts: scriptList() });
+}
+function findScript(id, includeAccount) {
+  const script = scripts(includeAccount).find(item => item.id === id);
+  if (!script) throw new Error('Script is no longer available.');
+  return script;
+}
+function editScript(current, name, source, includeAccount) {
+  if (findScript(current.id, includeAccount) !== current) {
+    throw new Error('The script changed during review. Open the latest version and try again.');
+  }
+  const next = suggestedScript(name, source);
+  if (current.kind === 'update') {
+    retainScript(next, state);
+    return next;
+  }
+  const scope = includeAccount && Object.hasOwn(account().scripts || {}, current.id) ? account() : state;
+  // A library entry can exist in both scopes, so preserve its account ownership.
+  const updated = { ...next, id: current.id, revision: randomUUID() };
+  writeScript(updated, scope);
+  return updated;
+}
+function apiOrigin(value) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error('Enter a self-hosted API host.');
+  const host = value.trim();
+  const url = URL.parse(/^[a-z][a-z\d+.-]*:\/\//i.test(host) ? host : 'https://' + host);
+  const loopback = url && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (!url || (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) ||
+      url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('Enter an HTTPS API host with no path, query, or credentials. Localhost may use HTTP.');
+  }
+  return url.origin;
+}
+async function api(endpoint, payload, bearer, origin) {
+  const response = await fetch(origin + endpoint, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+    headers: { 'Content-Type': 'application/json', ...(bearer ? { Authorization: 'Bearer ' + bearer } : {}) },
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) throw Object.assign(new Error('Transformable API returned ' + response.status), { status: response.status });
+  return response.json();
+}
+function secureStorageAvailable() {
+  return safeStorage.isEncryptionAvailable() &&
+    (process.platform !== 'linux' || !['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend()));
+}
+function publicProfile({ encryptedSudoPassword, ...profile }) {
+  return { ...profile, hasSudoPassword: Boolean(encryptedSudoPassword) };
+}
+function sameConnection(before, after) {
+  return Boolean(before && ['host', 'user', 'port', 'inventoryAddress'].every(key => before[key] === after[key]));
+}
+function withSudoPassword(profile, previous, password, remove) {
+  if (password !== undefined && (typeof password !== 'string' || /[\x00-\x1f\x7f]/.test(password) ||
+      Buffer.byteLength(password) > 1024)) throw new Error('Enter a sudo password up to 1024 bytes without control characters.');
+  if (remove === 'on' && password) throw new Error('Clear the password field to remove the saved password.');
+  if (password) {
+    if (!secureStorageAvailable()) throw new Error('Secure storage is unavailable on this device.');
+    profile.encryptedSudoPassword = safeStorage.encryptString(password).toString('base64');
+  } else if (remove !== 'on' && sameConnection(previous, profile) && previous.encryptedSudoPassword) {
+    profile.encryptedSudoPassword = previous.encryptedSudoPassword;
+  }
+  return profile;
+}
+function rememberedLoginPath() {
+  return path.join(app.getPath('userData'), 'remembered-login');
+}
+function forgetLogin() {
+  fs.rmSync(rememberedLoginPath(), { force: true });
+}
+function rememberLogin(origin, accountOwner, accessToken) {
+  if (!secureStorageAvailable()) return 'Signed in for this session. Secure storage is unavailable on this device.';
+  const file = rememberedLoginPath();
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    const encrypted = safeStorage.encryptString(JSON.stringify({ origin, owner: accountOwner, token: accessToken }));
+    fs.writeFileSync(temp, encrypted, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, file);
+  } catch {
+    try { fs.rmSync(temp, { force: true }); } catch {}
+    return 'Signed in for this session. The app could not save your login.';
+  }
+}
+async function restoreRememberedLogin() {
+  let saved;
+  try {
+    const encrypted = fs.readFileSync(rememberedLoginPath());
+    if (!secureStorageAvailable()) return 'Secure storage is unavailable. Sign in to reconnect.';
+    saved = JSON.parse(safeStorage.decryptString(encrypted));
+    if (apiOrigin(saved.origin) !== saved.origin || typeof saved.owner !== 'string' ||
+        !saved.owner || typeof saved.token !== 'string' || !saved.token) {
+      return 'The saved login could not be read. Sign in to reconnect.';
+    }
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    return 'The saved login could not be read. Sign in to reconnect.';
+  }
+  try {
+    const [next, profile] = await Promise.all([
+      fetchInventory(saved.token, saved.origin),
+      api('/api/user', null, saved.token, saved.origin).catch(() => null)
+    ]);
+    state.apiOrigin = saved.origin;
+    replaceInventory(next, saved.owner);
+    token = saved.token;
+    companyName = typeof profile?.company_name === 'string' ? profile.company_name.trim() : '';
+  } catch (error) {
+    if (error.status === 401) {
+      try { forgetLogin(); } catch {}
+      return 'Your saved session has expired. Sign in to reconnect.';
+    }
+    return 'Could not reconnect using your saved login. Sign in to try again.';
+  }
+}
+async function fetchInventory(bearer, origin) {
+  const next = new Map();
+  for (let page = 1; ; page++) {
+    const data = await api('/api/servers/index', { page, limit: 100, projection: 'mobile' }, bearer, origin);
+    if (!Array.isArray(data.list)) throw new Error('Invalid server inventory response.');
+    for (const server of data.list) {
+      const { id, title, ip_address, ubuntu_version, last_update_check_at } = server;
+      if (isLocalId(id)) throw new Error('Invalid account server ID.');
+      next.set(String(id), { id: String(id), title, ip_address, ubuntu_version, last_update_check_at });
+    }
+    if (page >= Number(data.last_page ?? 1)) break;
+    if (page >= 200) throw new Error('Inventory exceeded the page limit.');
+  }
+  return next;
+}
+function accountInventory() {
+  const profiles = owner ? Object.fromEntries(Object.entries(account().profiles)
+    .map(([id, profile]) => [id, publicProfile(profile)])) : {};
+  return { owner, servers: [...inventory.values()], profiles };
+}
+function replaceInventory(next, nextOwner) {
+  const invalidated = new Set([...inventory.values()].filter(item => {
+    const updated = next.get(item.id);
+    return owner !== nextOwner || !updated || updated.ip_address !== item.ip_address;
+  }).map(item => item.id));
+  closeServerSessions(id => invalidated.has(id));
+  owner = nextOwner;
+  inventory = next;
+  state.serverBackup = { owner, servers: [...inventory.values()] };
+  let backupSaved = true;
+  try { save(); }
+  catch (error) {
+    backupSaved = false;
+    console.warn('Could not save the Transformable server list:', error.message);
+  }
+  return { ...accountInventory(), invalidated: [...invalidated], backupSaved };
+}
+function refreshInventory() {
+  if (!token) throw new Error('Sign in to Transformable to refresh the server list.');
+  inventoryRefresh ??= fetchInventory(token, state.apiOrigin ?? defaultOrigin).then(next => {
+    publish('accountInventory', replaceInventory(next, owner));
+  }).finally(() => { inventoryRefresh = undefined; });
+  return inventoryRefresh;
+}
+function server(id) {
+  const value = isLocalId(id) ? state.local.servers[id]?.item : inventory.get(String(id));
+  if (!value) throw new Error('Server is unavailable.');
+  return value;
+}
+function connection(id) {
+  const item = server(id);
+  const profile = item.local ? state.local.servers[item.id].profile : account().profiles[item.id];
+  profileArgs(profile);
+  if (profile.inventoryAddress !== item.ip_address) throw new Error('Inventory address changed. Review the SSH profile.');
+  return { item, profile };
+}
+function stopProcessMonitor() {
+  processMonitor?.stop();
+  processMonitor = undefined;
+}
+function closeServerSessions(matches) {
+  if (processMonitor && matches(processMonitor.serverId)) stopProcessMonitor();
+  for (const [terminalId, { terminal, serverId }] of terminals) {
+    if (matches(serverId)) {
+      terminal.kill();
+      terminals.delete(terminalId);
+    }
+  }
+  for (const [terminalId, { serverId }] of pendingTerminalOutput) {
+    if (matches(serverId)) pendingTerminalOutput.delete(terminalId);
+  }
+}
+function targetName({ item, profile }) {
+  return item.title + ' (' + (profile.user ? profile.user + '@' : '') + profile.host +
+    (profile.port ? ', port ' + profile.port : '') + ')';
+}
+async function runSavedScript(script, { item, profile }, includeAccount, signal, { chatId, run, preflight } = {}) {
+  function validate() {
+    signal.throwIfAborted();
+    if (findScript(script.id, includeAccount) !== script) throw new Error('The script changed. Review the run again.');
+    if (connection(item.id).profile !== profile) throw new Error('SSH profile changed. Review the run again.');
+  }
+  validate();
+  if (preflight?.mode === 'optional') {
+    run?.onProgress({ status: 'Running preflight' });
+    const failure = await checkScriptPreflight(preflight, script, profile, signal);
+    if (failure) return { status: 'Blocked by preflight', output: failure };
+    validate();
+  }
+  if (script.id === rebootScript.id) {
+    run?.onProgress({ status: 'Running' });
+    const result = await reboot(profile, script.source, signal, run?.onProgress);
+    if (result.status === 'Reboot verified' || result.status === 'Rebooted with failed service checks') {
+      try {
+        validate();
+        publishRunTerminal(item, script.name, { chatId, ...run }, startTerminal(item.id));
+      } catch (error) {
+        result.output += '\nCould not open the SSH terminal: ' + error.message;
+      }
+    }
+    return result;
+  }
+  run?.onProgress({ status: 'Running in terminal' });
+  const { completion } = startRunTerminal(item, script.source, script.name, { chatId, ...run });
+  if (!run) return { status: 'Opened SSH terminal', output: '' };
+  const result = await completion;
+  const status = result.signal ? 'Stopped' : result.disconnected ? 'Outcome unknown' : 'Exit ' + result.exitCode;
+  return { status, output: result.disconnected ? 'SSH disconnected before reporting the script exit status.' : '' };
+}
+async function reviewServerAction(target, message, source, signal, options = { plainText: true }) {
+  const accepted = await reviewScript(message + ' on ' + targetName(target) + '?', source, signal, options);
+  signal.throwIfAborted();
+  if (accepted && connection(target.item.id).profile !== target.profile) {
+    throw new Error('SSH profile changed. Review a new proposal.');
+  }
+  return accepted;
+}
+function reviewScript(message, source, signal, options = {}) {
+  signal?.throwIfAborted();
+  return new Promise(resolve => {
+    const id = randomUUID();
+    const cancel = () => finish(false);
+    function finish(accepted) {
+      signal?.removeEventListener('abort', cancel);
+      scriptReviews.delete(id);
+      publish('scriptReviewClosed', { id });
+      resolve(accepted);
+    }
+    scriptReviews.set(id, (accepted, preflightEnabled) => {
+      if (accepted && options.preflight?.selectable) {
+        finish({ preflightEnabled: preflightEnabled ?? options.preflight.enabled });
+      } else finish(accepted);
+    });
+    signal?.addEventListener('abort', cancel, { once: true });
+    publish('scriptReview', { id, message, source, ...options });
+  });
+}
+async function batch(ids, concurrency, parallel) {
+  if (activeBatch) throw new Error('A batch is already active.');
+  const batch = { stopped: false };
+  activeBatch = batch;
+  try {
+    const selected = [...new Set(ids.map(String))];
+    if (token && selected.some(id => !isLocalId(id))) await refreshInventory();
+    const seen = new Set();
+    const targets = selected.map(id => {
+      const { item, profile } = connection(id);
+      const key = [profile.host.toLowerCase(), profile.port || 22].join(':');
+      if (seen.has(key)) throw new Error('Two selected servers share an SSH target.');
+      seen.add(key);
+      return { item, profile };
+    });
+    if (!targets.length) throw new Error('Select at least one server.');
+    const cap = Math.max(1, Math.min(8, Math.trunc(Number(concurrency) || 3)));
+    const run = { id: randomUUID(), started: Date.now(), rows: targets.map(({item}) => ({
+      id: item.id, title: item.title, phase: 'Preflight', log: ''
+    })) };
+    function record(runs, rows) {
+      runs.unshift({ ...run, rows });
+      runs.splice(30);
+    }
+    const localRows = run.rows.filter(row => isLocalId(row.id));
+    const accountRows = run.rows.filter(row => !isLocalId(row.id));
+    if (localRows.length) record(state.local.runs, localRows);
+    if (accountRows.length) record(account().runs, accountRows);
+    const emit = () => { save(); publish('runs', { runs: runHistory() }); };
+    emit();
+    const eligible = [];
+    for (const [index, { profile }] of targets.entries()) {
+      const row = run.rows[index];
+      if (batch.stopped) row.phase = 'Canceled';
+      else {
+        try {
+          const result = await updates.probe(profile);
+          row.log = (result.stdout + result.stderr).slice(-60000);
+          row.phase = result.code === 0 ? 'Queued' : 'Blocked';
+          if (result.code === 0) eligible.push(index);
+        } catch (error) { row.phase = 'Blocked'; row.log = error.message; }
+      }
+      emit();
+    }
+    if (!eligible.length) return;
+    const sessionDetail = eligible.length === 1 ? '' : parallel
+      ? 'Up to ' + cap + ' concurrent sessions. '
+      : 'One canary, then up to ' + cap + ' concurrent sessions. ';
+    const accepted = !batch.stopped && await reviewScript('Run Ubuntu upgrades?', updateScripts.upgrade.source, undefined, {
+      targets: eligible.map(i => run.rows[i].title), terminalOnly: true,
+      detail: sessionDetail +
+        'Refresh package indexes, then simulate and install a regular upgrade followed by a full upgrade. The full upgrade can remove packages. Answer sudo prompts in the run terminals.',
+    });
+    let timer;
+    const stream = () => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = undefined; emit(); }, 500);
+    };
+    async function install(index) {
+      const row = run.rows[index];
+      row.phase = 'Starting';
+      emit();
+      try {
+        row.phase = await updates.execute((source, onOutput) => {
+          const { completion } = startRunTerminal(targets[index].item, source, updateScripts.upgrade.name,
+            { runId: run.id, onOutput });
+          return completion;
+        }, ({ phase, log }) => {
+          if (phase) row.phase = phase;
+          if (log) row.log = (row.log + log).slice(-60000);
+          stream();
+        });
+      } catch (error) { row.phase = 'Outcome unknown'; row.log += '\n' + error.message; }
+      emit();
+      return row.phase;
+    }
+    if (accepted && !batch.stopped) {
+      const canary = parallel ? null : await install(eligible.shift());
+      if (parallel || canary === 'Succeeded' || canary === 'Reboot required') {
+        await Promise.all(Array.from({length: cap}, async () => {
+          while (!batch.stopped && eligible.length) {
+            const result = await install(eligible.shift());
+            if (result !== 'Succeeded' && result !== 'Reboot required') batch.stopped = true;
+          }
+        }));
+      }
+    }
+    for (const index of eligible) run.rows[index].phase = 'Canceled';
+    clearTimeout(timer);
+    emit();
+  } finally { activeBatch = undefined; }
+}
+
+function publishRunTerminal(item, name, { chatId, runId }, { terminalId }) {
+  publish('scriptTerminal', { terminalId, serverId: item.id, title: item.title, chatId, runId, name });
+}
+
+function startRunTerminal(item, source, name, { chatId, runId, onOutput }) {
+  const session = startTerminal(item.id, { source, name, onOutput });
+  publishRunTerminal(item, name, { chatId, runId }, session);
+  return session;
+}
+
+function setSudoPrompt(terminalId, session, prompt) {
+  if (session.sudoPrompt === prompt) return;
+  session.sudoPrompt = prompt;
+  publish('terminalSudoPrompt', { terminalId, prompt });
+}
+
+function startTerminal(id, { source, name, onOutput } = {}) {
+  const terminalId = randomUUID();
+  const markerName = 'transformable-' + randomUUID() + ':';
+  const marker = '\x1b]' + markerName;
+  const hasScript = source !== undefined;
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  const wrapper = [`export SUDO_PROMPT="$(printf "\\033]${markerName}sudo\\007")"`];
+  if (hasScript) {
+    // Run the script as a child so it can exit without replacing the wrapper.
+    wrapper.push(
+      "trap ':' INT",
+      'sh -c "$1" "$2"',
+      'status=$?',
+      `printf '\\033]${markerName}%03d\\007' "$status"`,
+      `printf '\\nScript exited (%s). SSH terminal remains open.\\n' "$status"`
+    );
+  }
+  wrapper.push('exec "${SHELL:-/bin/sh}" -il');
+  const commandArgs = [wrapper.join(hasScript ? '\n' : '; '), 'transformable'];
+  if (hasScript) commandArgs.push(source, name);
+  const command = 'sh -c ' + commandArgs.map(quote).join(' ');
+  const startedAt = Date.now();
+  const log = (stage, details = {}) => {
+    console.info('[ssh-terminal]', JSON.stringify({
+      timestamp: new Date().toISOString(), terminalId, stage, elapsedMs: Date.now() - startedAt, ...details
+    }));
+  };
+  let stage = 'profile';
+  let terminal, profile;
+  log('requested');
+  try {
+    ({ profile } = connection(id));
+    stage = 'load-pty';
+    const pty = require('node-pty');
+    stage = 'spawn-ssh';
+    log(stage, { executable: '/usr/bin/ssh', platform: process.platform, arch: process.arch });
+    // Pass password characters through verbatim, including a leading SSH escape character.
+    const args = [...profileArgs(profile), '-e', 'none', '-tt', profile.host, command];
+    terminal = pty.spawn('/usr/bin/ssh', args, {
+      name: 'xterm-256color', cols: 90, rows: 24, cwd: app.getPath('home'), env: process.env
+    });
+  } catch (error) {
+    log('failed', { step: stage, code: error.code, message: error.message });
+    throw error;
+  }
+  log('spawned', { pid: terminal.pid });
+  const session = { terminal, serverId: id, profile, sudoPrompt: null };
+  terminals.set(terminalId, session);
+  pendingTerminalOutput.set(terminalId, { serverId: id, data: '' });
+  function output(data) {
+    const buffer = pendingTerminalOutput.get(terminalId);
+    if (buffer) {
+      buffer.data = (buffer.data + data).slice(-65536);
+    } else publish('terminal', { terminalId, data });
+  }
+  let pending = '';
+  let promptNumber = 0;
+  const completion = new Promise(resolve => {
+    let scriptRunning = hasScript;
+    function terminalOutput(data) {
+      if (!data) return;
+      output(data);
+      if (scriptRunning) onOutput?.(data);
+    }
+    terminal.onData(data => {
+      setSudoPrompt(terminalId, session, null);
+      pending += data;
+      // Prompt and exit markers can be split across PTY chunks.
+      while (pending) {
+        const start = pending.indexOf(marker);
+        if (start < 0) {
+          const escape = pending.lastIndexOf('\x1b');
+          const partial = escape >= 0 && marker.startsWith(pending.slice(escape));
+          terminalOutput(partial ? pending.slice(0, escape) : pending);
+          pending = partial ? pending.slice(escape) : '';
+          break;
+        }
+        terminalOutput(pending.slice(0, start));
+        pending = pending.slice(start);
+        const end = pending.indexOf('\x07', marker.length);
+        if (end < 0 && pending.length < marker.length + 5) break;
+        const message = end < 0 ? '' : pending.slice(marker.length, end);
+        if (scriptRunning && /^\d{3}$/.test(message)) {
+          scriptRunning = false;
+          resolve({ exitCode: Number(message) });
+          pending = pending.slice(end + 1);
+        } else if (message === 'sudo') {
+          terminalOutput('[sudo] Password: ');
+          pending = pending.slice(end + 1);
+          if (!pending && terminals.has(terminalId)) setSudoPrompt(terminalId, session, ++promptNumber);
+        } else {
+          terminalOutput(marker);
+          pending = pending.slice(marker.length);
+        }
+      }
+    });
+    terminal.onExit(({ exitCode, signal }) => {
+      log('exited', { exitCode, signal });
+      setSudoPrompt(terminalId, session, null);
+      terminals.delete(terminalId);
+      terminalOutput(pending);
+      output('\r\nSSH exited (' + exitCode + ')\r\n');
+      resolve({ exitCode, signal, disconnected: true });
+    });
+  });
+  return { terminalId, completion };
+}
+
+const actions = {
+  initialize: async () => {
+    const loginNotice = await restoreLogin;
+    return {
+      home: app.getPath('home'), chats: state.chats, scripts: scriptList(), scriptSourceLimit: sourceLimit,
+      apiOrigin: state.apiOrigin ?? defaultOrigin, defaultOrigin, dashboard, local: localInventory(), runs: runHistory(),
+      account: accountInventory(), signedIn: Boolean(token), companyName, loginNotice: token ? undefined : loginNotice,
+      modelSettings: modelSettings()
+    };
+  },
+  login: async ({ email, password, forgeKey, instance, host, rememberMe }) => {
+    await restoreLogin;
+    if (token || loginPending) throw new Error('This app already has an active or pending sign-in.');
+    const origin = instance === 'self-hosted' ? apiOrigin(host) : defaultOrigin;
+    loginPending = true;
+    try {
+      const login = await api('/api/login', { username: email, password, ...(forgeKey ? { forge_api_key: forgeKey } : {}) }, undefined, origin);
+      if (!login.access_token || !login.user?.id) throw new Error('Sign-in returned no account token.');
+      const [next, profile] = await Promise.all([
+        fetchInventory(login.access_token, origin),
+        api('/api/user', null, login.access_token, origin).catch(() => null)
+      ]);
+      const userId = String(login.user.id);
+      const nextOwner = origin === defaultOrigin ? userId : JSON.stringify([origin, userId]);
+      const switchingAccounts = owner && owner !== nextOwner;
+      if (switchingAccounts && pendingRequests > 1) {
+        throw new Error('Wait for active operations to finish before switching accounts.');
+      }
+      let dashboardSignedIn;
+      if (origin === defaultOrigin) {
+        const webSession = session.fromPartition(dashboard.partition);
+        try {
+          await clearDashboardCookies(webSession, dashboard.url);
+          await signInDashboard(webSession, dashboard.url, { email: login.user.email || email, password });
+          dashboardSignedIn = true;
+        } catch {
+          await clearDashboardCookies(webSession, dashboard.url).catch(() => {});
+          dashboardSignedIn = false;
+        }
+      }
+      if (switchingAccounts && pendingRequests > 1) {
+        if (dashboardSignedIn) await clearDashboardCookies(session.fromPartition(dashboard.partition), dashboard.url);
+        throw new Error('Wait for active operations to finish before switching accounts.');
+      }
+      forgetLogin();
+      const loginNotice = rememberMe === true ? rememberLogin(origin, nextOwner, login.access_token) : undefined;
+      state.apiOrigin = origin;
+      const account = replaceInventory(next, nextOwner);
+      token = login.access_token;
+      restoreLogin = Promise.resolve();
+      companyName = typeof profile?.company_name === 'string' ? profile.company_name.trim() : '';
+      return { account, companyName, apiOrigin: origin, runs: runHistory(), scripts: scriptList(), dashboardSignedIn, loginNotice };
+    } finally {
+      loginPending = false;
+    }
+  },
+  disconnect: async () => {
+    await restoreLogin;
+    if (loginPending || inventoryRefresh) throw new Error('Wait for the server list to finish loading before signing out.');
+    disconnectPending = true;
+    try {
+      if (state.apiOrigin === defaultOrigin) {
+        await clearDashboardCookies(session.fromPartition(dashboard.partition), dashboard.url);
+      }
+      forgetLogin();
+      token = undefined;
+      companyName = '';
+    } finally {
+      disconnectPending = false;
+    }
+  },
+  refresh: refreshInventory,
+  profile: ({ id, host, user, port, sudoPassword, removeSudoPassword }) => {
+    if (activeBatch) throw new Error('Wait for the batch to finish before changing profiles.');
+    const item = server(id);
+    if (item.local) throw new Error('Edit the local server to change its SSH profile.');
+    const profile = { host, user, port, inventoryAddress: item.ip_address };
+    profileArgs(profile);
+    const profiles = account().profiles;
+    const previous = profiles[id];
+    profiles[id] = withSudoPassword(profile, previous, sudoPassword, removeSudoPassword);
+    try { save(); }
+    catch (error) {
+      if (previous) profiles[id] = previous;
+      else delete profiles[id];
+      throw error;
+    }
+    return publicProfile(profile);
+  },
+  saveLocalServer: ({ id, title, host, user, port, sudoPassword, removeSudoPassword }) => {
+    if (activeBatch && id) throw new Error('Wait for the batch to finish before editing this server.');
+    if (id && (!isLocalId(id) || !state.local.servers[id])) throw new Error('Local server is unavailable.');
+    title = typeof title === 'string' ? title.trim() : '';
+    if (!title || title.length > 120) throw new Error('Enter a server name of up to 120 characters.');
+    if (typeof host !== 'string' || typeof user !== 'string' || typeof port !== 'string') {
+      throw new Error('Enter a valid SSH profile.');
+    }
+    host = host.trim();
+    const profile = { host, user: user.trim(), port: port.trim(), inventoryAddress: host };
+    profileArgs(profile);
+    id ||= 'local:' + randomUUID();
+    const servers = state.local.servers;
+    const previous = servers[id];
+    const connectionChanged = previous && !sameConnection(previous.profile, profile);
+    withSudoPassword(profile, previous?.profile, sudoPassword, removeSudoPassword);
+    servers[id] = { item: { id, title, ip_address: host, local: true },
+      profile: previous && !connectionChanged && !sudoPassword && removeSudoPassword !== 'on' ? previous.profile : profile };
+    try { save(); }
+    catch (error) {
+      if (previous) servers[id] = previous;
+      else delete servers[id];
+      throw error;
+    }
+    if (connectionChanged) closeServerSessions(serverId => serverId === id);
+    return { id, local: localInventory() };
+  },
+  removeLocalServer: ({ id }) => {
+    if (pendingRequests > 1) throw new Error('Wait for active operations to finish before removing this server.');
+    const servers = state.local.servers;
+    if (!isLocalId(id) || !servers[id]) throw new Error('Local server is unavailable.');
+    const previous = servers[id];
+    delete servers[id];
+    try { save(); }
+    catch (error) { servers[id] = previous; throw error; }
+    closeServerSessions(serverId => serverId === id);
+    return localInventory();
+  },
+  localList: async ({ directory }) => {
+    const entries = await fsp.readdir(directory, { withFileTypes: true });
+    return { directory, entries: await Promise.all(entries.map(async entry => {
+      const stat = await fsp.lstat(path.join(directory, entry.name)).catch(() => null);
+      return { name: entry.name, kind: entry.isDirectory() ? 'd' : entry.isSymbolicLink() ? 'l' : '-', size: stat?.size, modified: stat?.mtime.toISOString() };
+    })) };
+  },
+  remoteList: async ({ id, directory }) => {
+    const target = connection(id);
+    directory = directory === '.' ? directory : remotePath(directory);
+    return remoteList(target.profile, directory);
+  },
+  transfer: async ({ id, transferId, direction, local, remote }) => {
+    const target = connection(id);
+    if (direction !== 'upload' && direction !== 'download') throw new Error('Invalid transfer direction.');
+    if (typeof local !== 'string' || !path.isAbsolute(local)) throw new Error('Enter an absolute local path.');
+    const upload = direction === 'upload';
+    remote = remotePath(remote);
+    const paths = (upload ? 'From this Mac\n' + local + '\n\nTo the server\n' + remote
+      : 'From the server\n' + remote + '\n\nTo this Mac\n' + local) + '\n\nThe destination may be replaced.';
+    if (!await reviewServerAction(target, upload ? 'Upload via SFTP' : 'Download via SFTP',
+      paths, AbortSignal.timeout(180000))) return false;
+    const controller = new AbortController();
+    transfers.set(transferId, controller);
+    publish('transfer', { transferId, status: 'Transferring' });
+    try {
+      await transferFile(target.profile, direction, local, remote, {
+        signal: controller.signal,
+        onProgress: progress => publish('transfer', { transferId, status: 'Transferring', ...progress })
+      });
+      return true;
+    }
+    finally { transfers.delete(transferId); }
+  },
+  cancelTransfer: ({ transferId }) => transfers.get(transferId)?.abort(),
+  processMonitorStart: ({ id, monitorId }) => {
+    if (typeof monitorId !== 'string' || !/^[a-f0-9-]{36}$/.test(monitorId)) throw new Error('Invalid process monitor ID.');
+    const { profile } = connection(id);
+    stopProcessMonitor();
+    const stop = startProcessMonitor(profile, update => {
+      if (processMonitor?.id !== monitorId) return;
+      if (update.error) stopProcessMonitor();
+      publish('processMonitor', { monitorId, ...update });
+    });
+    processMonitor = { id: monitorId, serverId: id, stop };
+  },
+  processMonitorStop: ({ monitorId }) => {
+    if (processMonitor?.id === monitorId) stopProcessMonitor();
+  },
+  terminalStart: ({ id }) => startTerminal(id).terminalId,
+  terminalCheck: ({ id, check }) => {
+    const command = terminalChecks.get(check);
+    if (!command) throw new Error('Unknown terminal check.');
+    startRunTerminal(server(id), command.source, command.name, {});
+  },
+  terminalReboot: async ({ id }) => {
+    const target = connection(id);
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'warning',
+      message: `Reboot ${targetName(target)}?`,
+      detail: 'Runs sudo reboot in a new SSH session. A reboot interrupts active sessions and services.',
+      buttons: ['Cancel', 'Reboot'],
+      defaultId: 0,
+      cancelId: 0
+    });
+    if (response !== 1) return;
+    if (!sameConnection(target.profile, connection(id).profile)) {
+      throw new Error('The SSH profile changed. Review the reboot again.');
+    }
+    startRunTerminal(target.item, 'sudo reboot', 'sudo reboot', {});
+  },
+  terminalCopy: ({ text }) => {
+    if (typeof text !== 'string') throw new Error('Invalid terminal output.');
+    clipboard.writeText(text);
+  },
+  terminalReady: ({ terminalId }) => {
+    if (!pendingTerminalOutput.has(terminalId)) return;
+    const { data } = pendingTerminalOutput.get(terminalId);
+    pendingTerminalOutput.delete(terminalId);
+    publish('terminal', { terminalId, data });
+    publish('terminalSudoPrompt', { terminalId, prompt: terminals.get(terminalId)?.sudoPrompt ?? null });
+  },
+  terminalWrite: ({ terminalId, data }) => {
+    const session = terminals.get(terminalId);
+    if (!session) return;
+    setSudoPrompt(terminalId, session, null);
+    session.terminal.write(data);
+  },
+  terminalFillSudo: ({ terminalId, prompt }) => {
+    const session = terminals.get(terminalId);
+    if (!session?.sudoPrompt || session.sudoPrompt !== prompt) throw new Error('This sudo prompt is no longer active.');
+    const { profile } = connection(session.serverId);
+    if (!sameConnection(session.profile, profile)) throw new Error('The SSH profile changed. Reopen the terminal to use its saved password.');
+    if (!profile.encryptedSudoPassword) throw new Error('Save a sudo password in this server’s settings first.');
+    if (!secureStorageAvailable()) throw new Error('Secure storage is unavailable on this device.');
+    let password;
+    try { password = safeStorage.decryptString(Buffer.from(profile.encryptedSudoPassword, 'base64')); }
+    catch { throw new Error('The saved sudo password could not be read. Save it again in the server settings.'); }
+    setSudoPrompt(terminalId, session, null);
+    session.terminal.write(password + '\r');
+  },
+  terminalResize: ({ terminalId, cols, rows }) => { terminals.get(terminalId)?.terminal.resize(cols, rows); },
+  terminalClose: ({ terminalId }) => {
+    pendingTerminalOutput.delete(terminalId);
+    const session = terminals.get(terminalId);
+    terminals.delete(terminalId);
+    session?.terminal.kill();
+  },
+  batch: ({ ids, concurrency, parallel }) => batch(ids, concurrency, parallel === true),
+  recheck: async ({ id }) => {
+    const { profile } = connection(id);
+    const result = await updates.probe(profile);
+    return [result.stdout, result.stderr].filter(Boolean).join('\n') || 'Check ended with status ' + result.code;
+  },
+  stopBatch: () => { if (activeBatch) activeBatch.stopped = true; },
+  decideScript: ({ id, accepted, preflightEnabled }) => {
+    scriptReviews.get(id)?.(accepted === true,
+      typeof preflightEnabled === 'boolean' ? preflightEnabled : undefined);
+  },
+  editScript: ({ id, revision, name, source }) => {
+    const includeAccount = Boolean(owner);
+    const current = findScript(id, includeAccount);
+    if (current.revision !== revision) throw new Error('The script changed. Open the latest version and try again.');
+    return editScript(current, name, source, includeAccount);
+  },
+  createScript: ({ name, source }) => {
+    const script = { ...suggestedScript(name, source), id: randomUUID() };
+    writeScript(script, state);
+    return script;
+  },
+  runScripts: async ({ id, revision, serverIds, runId, preflightEnabled, fleet }) => {
+    const includeAccount = Boolean(owner);
+    const script = findScript(id, includeAccount);
+    if ((script.kind !== 'saved' && script.id !== updateScripts.preflight.id) || script.revision !== revision) {
+      throw new Error('Select the latest runnable script.');
+    }
+    const targets = [...new Set(serverIds.map(String))].map(connection);
+    if (!targets.length) throw new Error('Select at least one server.');
+    const names = targets.map(targetName);
+    const isReboot = script.id === rebootScript.id;
+    const plan = scriptPreflight(script);
+    const enabled = plan?.mode === 'optional' &&
+      (typeof preflightEnabled === 'boolean' ? preflightEnabled : plan.defaultEnabled);
+    const signal = AbortSignal.timeout(180000);
+    const approved = await reviewScript('Run ' + script.name + ' on ' + targets.length + ' server' +
+      (targets.length === 1 ? '?' : 's?'), script.source, signal,
+      { targets: names, terminalOnly: !isReboot,
+        preflight: plan && { mode: plan.mode, description: plan.description, enabled } });
+    if (!approved) return false;
+    const concurrent = isReboot ? 1 : fleet === true ? targets.length : 3;
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(concurrent, targets.length) }, async () => {
+      while (next < targets.length) {
+        const target = targets[next++];
+        const serverId = target.item.id;
+        const emit = details => publish('scriptRunRow', { runId, serverId, ...details });
+        let result;
+        try {
+          result = await runSavedScript(script, target, includeAccount, AbortSignal.timeout(enabled ? 180000 : 155000),
+            { preflight: enabled ? plan : null, run: { runId, onProgress: emit } });
+        } catch (error) {
+          result = { status: error.name === 'AbortError' || error.name === 'TimeoutError' ? 'Timed out' : 'Failed', output: error.message };
+        }
+        emit(result);
+        if (isReboot && result.status !== 'Reboot verified') {
+          for (const pending of targets.slice(next)) {
+            publish('scriptRunRow', { runId, serverId: pending.item.id, status: 'Skipped', output: 'A previous server did not pass reboot verification.' });
+          }
+          return;
+        }
+      }
+    }));
+    return true;
+  },
+  chats: ({ chats }) => { state.chats = chats; save(); },
+  saveModelSettings: ({ baseUrl, defaultModelId }) => {
+    if (typeof defaultModelId !== 'string') throw new Error('Enter a valid model ID.');
+    const nextBaseUrl = typeof baseUrl === 'string' && !baseUrl.trim() ? '' : normalizeModelBaseUrl(baseUrl);
+    const nextModelId = defaultModelId.trim();
+    const previous = { modelBaseUrl: state.modelBaseUrl, defaultModelId: state.defaultModelId };
+    if (nextBaseUrl === (previous.modelBaseUrl ?? '') && nextModelId === (previous.defaultModelId ?? '')) {
+      return modelSettings();
+    }
+    state.modelBaseUrl = nextBaseUrl || undefined;
+    state.defaultModelId = nextModelId || undefined;
+    try { save(); }
+    catch (error) { Object.assign(state, previous); throw error; }
+    return modelSettings();
+  },
+  modelList: async () => {
+    const { baseUrl, defaultModelId } = modelSettings();
+    try {
+      const models = await listModels(baseUrl);
+      return { model: defaultModel(models, defaultModelId), models };
+    } catch (error) { return { model: defaultModel([], defaultModelId), models: [], error: error.message }; }
+  },
+  chat: payload => chat(payload, publish, async (proposal, signal) => {
+    const includeAccount = Boolean(payload.serverId && !isLocalId(payload.serverId) && owner);
+    if (proposal.action === 'readScript' || proposal.action === 'editScript') {
+      if (payload.serverId) server(payload.serverId);
+      const current = findScript(proposal.id, includeAccount);
+      if (proposal.action === 'readScript') {
+        const accepted = await reviewScript('Read ' + current.name + ' and share it with the local model?', current.source, signal);
+        signal.throwIfAborted();
+        return accepted
+          ? { heading: current.name, output: current.source, language: 'bash' }
+          : 'Script read denied.';
+      }
+      const name = current.kind === 'update' ? current.name.replace(/\.sh$/, '-custom.sh') : current.name;
+      const next = suggestedScript(name, proposal.source);
+      const accepted = await reviewScript('Save changes to ' + next.name + '?', next.source, signal,
+        { previousSource: current.source, approvalLabel: current.kind === 'update' ? 'Save edited copy' : 'Approve changes' });
+      signal.throwIfAborted();
+      if (!accepted) return 'Script update denied.';
+      const updated = editScript(current, next.name, next.source, includeAccount);
+      return 'Saved ' + updated.name + '.\nScript ID: ' + updated.id;
+    }
+    if (proposal.action === 'addScript') {
+      if (payload.serverId) server(payload.serverId);
+      const scope = includeAccount ? account() : state;
+      const script = suggestedScript(proposal.name, proposal.source);
+      if (scope.scripts?.[script.id]) return script.name + ' is already saved.\nScript ID: ' + script.id;
+      const accepted = await reviewScript('Save ' + script.name + ' to Scripts?', script.source, signal);
+      signal.throwIfAborted();
+      if (!accepted) return 'Script save denied.';
+      retainScript(script, scope);
+      return 'Saved ' + script.name + ' to Scripts.\nScript ID: ' + script.id;
+    }
+    const connectionTarget = connection(payload.serverId);
+    const { item, profile } = connectionTarget;
+    const target = targetName(connectionTarget);
+    const review = (message, details, options) => reviewServerAction(connectionTarget, message, details, signal, options);
+    if (proposal.action === 'runScript') {
+      const script = scripts(includeAccount).find(script => script.kind === 'saved' && script.id === proposal.id);
+      if (!script) throw new Error('Choose a saved script from Scripts.');
+      const plan = scriptPreflight(script);
+      const approved = await review('Run ' + script.name, script.source, { terminalOnly: script.id !== rebootScript.id,
+        preflight: plan && { mode: plan.mode, description: plan.description,
+          enabled: plan.defaultEnabled, selectable: plan.mode === 'optional' } });
+      if (!approved) return 'Script run denied.';
+      const result = await runSavedScript(script, { item, profile }, includeAccount, signal,
+        { chatId: payload.id, preflight: approved.preflightEnabled ? plan : null });
+      return { heading: script.name + ' on ' + target + '\n' + result.status, output: result.output };
+    }
+    if (proposal.action === 'read') {
+      const source = remotePath(proposal.path);
+      if (!await review('Read a file via SFTP', source + '\nRead and share up to 64 KiB with the local model.')) return 'Denied by operator.';
+      const bytes = await readRemote(profile, source, signal);
+      const excerpt = bytes.subarray(0, 65536);
+      if (excerpt.includes(0)) return 'This file contains binary data. Use SFTP download to save a copy.';
+      return { heading: source, output: excerpt.toString('utf8'), truncated: bytes.length > excerpt.length };
+    }
+    if (proposal.action === 'download') {
+      const source = remotePath(proposal.path);
+      const destination = await dialog.showSaveDialog(window, { title: 'Download from ' + target, defaultPath: path.basename(source) });
+      if (destination.canceled || !await review('Download a file via SFTP',
+        'From the server\n' + source + '\n\nTo this Mac\n' + destination.filePath + '\n\nThe destination may be replaced.')) return 'Denied by operator.';
+      await transferFile(profile, 'download', destination.filePath, source, { signal });
+      return 'Downloaded to the operator’s chosen location.';
+    }
+    if (proposal.action === 'create' || proposal.action === 'update') {
+      const destination = remotePath(proposal.path);
+      if (typeof proposal.content !== 'string' || proposal.content.length > 12000) throw new Error('File proposals support up to 12,000 characters of text.');
+      let previous;
+      if (proposal.action === 'update') {
+        if (!await review('Read the current file via SFTP', destination + '\nThe snapshot stays in the app.')) return 'Denied by operator.';
+        const metadata = await remoteMetadata(profile, destination, signal);
+        const contents = await readRemote(profile, destination, signal);
+        if (contents.length > 12000 || contents.includes(0)) throw new Error('File update review supports small text files.');
+        previous = { metadata, contents };
+      }
+      const preview = destination + '\n\n' + (previous ? 'Current contents:\n' + previous.contents.toString('utf8') + '\n\n' : '') + 'Proposed contents:\n' + proposal.content;
+      if (!await review(proposal.action === 'create' ? 'Create a file via SFTP' : 'Replace a file via SFTP', preview)) return 'Denied by operator.';
+      await withTemp(async temporary => {
+        await fsp.writeFile(temporary, proposal.content, { mode: 0o600 });
+        await transferFile(profile, 'upload', temporary, destination, { signal, exclusive: !previous, previous });
+      });
+      return 'Saved ' + destination;
+    }
+    if (proposal.action === 'command') {
+      const commands = { uptime: 'uptime', disk: 'df -h', memory: 'free -h', os: 'cat /etc/os-release' };
+      if (typeof proposal.command !== 'string' || !proposal.command.trim() ||
+          Buffer.byteLength(proposal.command) > 12000) {
+        throw new Error('The command must contain between 1 and 12,000 bytes of shell source.');
+      }
+      if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(proposal.command)) {
+        throw new Error('The command contains control characters that cannot be displayed in the review.');
+      }
+      if (!Object.hasOwn(commands, proposal.command)) {
+        if (!await review('Run a command', proposal.command, {
+          sourceLabel: 'Shell command', approvalLabel: 'Approve and open SSH terminal',
+          detail: 'Answer any prompts in the SSH terminal. The terminal stays open after the command exits.'
+        })) return 'Denied by operator.';
+        startRunTerminal(item, proposal.command, 'Chat command', { chatId: payload.id });
+        return 'Opened SSH terminal on ' + target + '.';
+      }
+      const command = commands[proposal.command];
+      if (!await review('Run a command', command, { sourceLabel: 'Shell command' })) return 'Denied by operator.';
+      const result = await ssh(profile, command, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]), limit: 64000 });
+      const output = result.stdout && result.stderr && !result.stdout.endsWith('\n')
+        ? result.stdout + '\n' + result.stderr : result.stdout + result.stderr;
+      return { heading: 'Exit ' + result.code, output };
+    }
+    throw new Error('Unsupported proposal.');
+  }, scripts(Boolean(payload.serverId && !isLocalId(payload.serverId) && owner)).map(({ id, name, kind }) => ({ id, name, kind })),
+  modelSettings()),
+  stopChat: ({ id }) => stopChat(id)
+};
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else app.whenReady().then(() => {
+  const iconPath = path.join(__dirname, 'app-icon.png');
+  if (app.dock) {
+    app.dock.setIcon(iconPath);
+    // The standard macOS About panel takes its icon from the app bundle.
+    const menu = Menu.getApplicationMenu();
+    const appMenu = menu.items.find(item => item.role === 'appmenu').submenu;
+    const aboutIndex = appMenu.items.findIndex(item => item.role === 'about');
+    const about = appMenu.items[aboutIndex];
+    about.visible = false;
+    appMenu.insert(aboutIndex, new MenuItem({
+      label: about.label,
+      click: async () => {
+        const { response } = await dialog.showMessageBox(window, {
+          message: app.name,
+          detail: `Version ${app.getVersion()}`,
+          icon: iconPath,
+          buttons: ['OK', 'Visit transformable.app'],
+          cancelId: 0
+        });
+        if (response === 1) {
+          try {
+            await shell.openExternal('https://transformable.app/');
+          } catch {
+            dialog.showErrorBox('Could not open the website', 'Open https://transformable.app/ in your browser.');
+          }
+        }
+      }
+    }));
+    Menu.setApplicationMenu(menu);
+  } else {
+    app.setAboutPanelOptions({ iconPath });
+  }
+  storage = path.join(app.getPath('userData'), 'state.json');
+  try { state = JSON.parse(fs.readFileSync(storage, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; state = { accounts: {}, chats: [] }; }
+  state.local ??= { servers: {}, runs: [] };
+  if (state.serverBackup) {
+    owner = state.serverBackup.owner;
+    inventory = new Map(state.serverBackup.servers.map(item => [item.id, item]));
+  }
+  for (const account of [state.local, ...Object.values(state.accounts)]) {
+    for (const run of account.runs) for (const row of run.rows) {
+      if (['Queued','Preflight'].includes(row.phase)) row.phase = 'Canceled';
+      if (['Starting','Refreshing indexes','Checking proposed changes','Installing','Verifying'].includes(row.phase)) row.phase = 'Outcome unknown';
+    }
+  }
+  restoreLogin = restoreRememberedLogin();
+  ipcMain.handle('desktop:request', async (event, action, payload) => {
+    if (!window || window.isDestroyed() || event.sender !== window.webContents || !event.senderFrame ||
+      event.senderFrame !== event.sender.mainFrame || event.senderFrame.url !== pathToFileURL(entry).href ||
+      !Object.hasOwn(actions, action)) throw new Error('Invalid desktop request.');
+    if (disconnectPending) throw new Error('Wait for the instance switch to finish.');
+    pendingRequests++;
+    try { return await actions[action](payload ?? {}); }
+    finally { pendingRequests--; }
+  });
+  window = new BrowserWindow({
+    width: 1380, height: 910, minWidth: 780, minHeight: 580, titleBarStyle: 'hiddenInset', backgroundColor: '#151412',
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: true }
+  });
+  const dashboardSession = session.fromPartition(dashboard.partition);
+  const dashboardOrigin = new URL(dashboard.url).origin;
+  dashboardSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  dashboardSession.setPermissionCheckHandler(() => false);
+  dashboardSession.webRequest.onBeforeRequest((details, callback) => {
+    const url = URL.parse(details.url);
+    callback({ cancel: details.resourceType === 'mainFrame' &&
+      (url?.protocol !== 'https:' || url.origin !== dashboardOrigin || Boolean(url.username || url.password)) });
+  });
+  window.webContents.on('will-attach-webview', (event, preferences, params) => {
+    if (params.src !== dashboard.url || params.partition !== dashboard.partition) {
+      event.preventDefault();
+      return;
+    }
+    delete preferences.preload;
+    Object.assign(preferences, {
+      session: dashboardSession, sandbox: true, contextIsolation: true, webSecurity: true,
+      nodeIntegration: false, nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false,
+      allowRunningInsecureContent: false, webviewTag: false
+    });
+  });
+  window.webContents.on('did-attach-webview', (_event, guest) => {
+    guest.setWindowOpenHandler(() => ({ action: 'deny' }));
+    const keepOnDashboard = event => {
+      const url = URL.parse(event.url);
+      if (event.isMainFrame && (url?.protocol !== 'https:' || url.origin !== dashboardOrigin)) event.preventDefault();
+    };
+    guest.on('will-navigate', keepOnDashboard);
+    guest.on('will-redirect', keepOnDashboard);
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  window.on('close', event => {
+    if (activeBatch) { event.preventDefault(); activeBatch.stopped = true; }
+  });
+  window.on('closed', stopProcessMonitor);
+  window.webContents.on('did-start-loading', stopProcessMonitor);
+  window.webContents.on('render-process-gone', stopProcessMonitor);
+  window.loadFile(entry);
+  if (process.argv.includes('--smoke-test')) {
+    window.webContents.once('did-finish-load', async () => {
+      try {
+        const result = await window.webContents.executeJavaScript(
+          'window.desktop.request("initialize").then(result => Boolean(result.home && document.querySelector(".composer")))'
+        );
+        if (!result) throw new Error('Renderer or preload did not initialize.');
+        console.log('Electron renderer and preload passed.');
+        setTimeout(() => app.exit(0), 300);
+      } catch (error) { console.error(error); app.exit(1); }
+    });
+  }
+});
+app.on('window-all-closed', () => app.quit());
+app.on('before-quit', event => {
+  if (activeBatch) { event.preventDefault(); activeBatch.stopped = true; }
+});
