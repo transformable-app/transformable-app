@@ -154,10 +154,10 @@ async function withTemp(action) {
   finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-async function readRemote(profile, source, signal) {
+async function readRemote(profile, source, signal, maxBytes = 8 * 1024 * 1024) {
   return withTemp(async temporary => {
     await sftp(profile, 'get ' + sftpQuote(remotePath(source)) + ' ' + sftpQuote(temporary), { signal });
-    if ((await lstat(temporary)).size > 8 * 1024 * 1024) throw new Error('Use Download for files larger than 8 MiB.');
+    if ((await lstat(temporary)).size > maxBytes) throw new Error('Use Download for files larger than ' + (maxBytes / (1024 * 1024)) + ' MiB.');
     return readFile(temporary);
   });
 }

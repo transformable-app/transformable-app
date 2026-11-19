@@ -10,9 +10,12 @@ const { updateScripts, suggestedScript, library, sourceLimit, rebootScript, scri
 const { checkScriptPreflight } = require('./script-preflight.cjs');
 const { reboot } = require('./reboot.cjs');
 const { chat, stopChat, listModels, defaultModel, normalizeModelBaseUrl } = require('./chat.cjs');
+const { defaultSystemPrompt, normalizeSystemPrompt } = require('./model-prompts.cjs');
+const { chatFileLimit, chatFileLimitLabel, fileReadResult } = require('./chat-files.cjs');
 const { signInDashboard, clearDashboardCookies } = require('./dashboard.cjs');
 const { startProcessMonitor } = require('./process-monitor.cjs');
 const { detectLogs, readLog, readLogWithPassword, createLogRecorder } = require('./server-logs.cjs');
+const { maxFileBytes, transferPassword, collectCredentials, encryptCredentials, decryptCredentials, mergeCredentials } = require('./credential-transfer.cjs');
 
 // Keep the existing state directory when changing the displayed app name.
 app.setPath('userData', app.getPath('userData'));
@@ -38,6 +41,7 @@ let logRecorder;
 let inventoryRefresh;
 let restoreLogin;
 let companyName = '';
+let credentialTransferPending = false;
 const publish = (type, data) => {
   if (window && !window.isDestroyed()) window.webContents.send('desktop:event', { type, ...data });
 };
@@ -45,8 +49,11 @@ function save() {
   fs.writeFileSync(storage + '.tmp', JSON.stringify(state), { mode: 0o600 });
   fs.renameSync(storage + '.tmp', storage);
 }
-function modelSettings() {
-  return { baseUrl: state.modelBaseUrl ?? '', defaultModelId: state.defaultModelId ?? '' };
+function modelSettings(serverId) {
+  const item = serverId ? server(serverId) : undefined;
+  const profile = item ? (item.local ? state.local.servers[item.id].profile : account().profiles[item.id]) : undefined;
+  return { baseUrl: state.modelBaseUrl ?? '', defaultModelId: state.defaultModelId ?? '',
+    systemPrompt: state.systemPrompt || defaultSystemPrompt, serverSystemPrompt: profile?.systemPrompt ?? '' };
 }
 function account() {
   if (!owner) throw new Error('Connect transformable.app to load your servers.');
@@ -659,11 +666,99 @@ const actions = {
     }
   },
   refresh: refreshInventory,
-  profile: ({ id, host, user, port, sudoPassword, removeSudoPassword }) => {
+  exportCredentials: async ({ password }) => {
+    if (credentialTransferPending) throw new Error('Wait for the credential transfer to finish.');
+    transferPassword(password);
+    credentialTransferPending = true;
+    let temporary;
+    try {
+      await restoreLogin;
+      const collected = collectCredentials(state, savedSudoPassword);
+      const { canceled, filePath } = await dialog.showSaveDialog(window, {
+        title: 'Export saved SSH credentials',
+        defaultPath: `transformable-credentials-${new Date().toISOString().slice(0, 10)}.tcredentials`,
+        filters: [{ name: 'Encrypted Transformable credentials', extensions: ['tcredentials'] }]
+      });
+      if (canceled || !filePath) return { canceled: true };
+      const encrypted = await encryptCredentials(collected.bundle, password);
+      temporary = `${filePath}.${randomUUID()}.tmp`;
+      await fsp.writeFile(temporary, encrypted, { mode: 0o600, flag: 'wx' });
+      await fsp.rename(temporary, filePath);
+      temporary = undefined;
+      return { count: collected.count };
+    } finally {
+      if (temporary) await fsp.rm(temporary, { force: true }).catch(() => {});
+      credentialTransferPending = false;
+    }
+  },
+  importCredentials: async ({ password }) => {
+    if (credentialTransferPending) throw new Error('Wait for the credential transfer to finish.');
+    transferPassword(password);
+    credentialTransferPending = true;
+    const requireIdle = () => {
+      if (activeBatch || loginPending || inventoryRefresh || pendingRequests > 1) {
+        throw new Error('Wait for active operations to finish before importing credentials.');
+      }
+    };
+    try {
+      await restoreLogin;
+      requireIdle();
+      const { canceled, filePaths } = await dialog.showOpenDialog(window, {
+        title: 'Import saved SSH credentials', properties: ['openFile'],
+        filters: [{ name: 'Encrypted Transformable credentials', extensions: ['tcredentials'] }]
+      });
+      if (canceled || !filePaths?.[0]) return { canceled: true };
+      const file = await fsp.open(filePaths[0], 'r');
+      let contents;
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size > maxFileBytes) throw new Error('Choose a credential transfer file up to 16 MB.');
+        // Read a bounded snapshot even if another process grows the file.
+        const bytes = Buffer.alloc(stat.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        contents = bytes.subarray(0, offset).toString('utf8');
+      } finally { await file.close(); }
+      const { bundle, count, passwords } = await decryptCredentials(contents, password);
+      if (passwords && !secureStorageAvailable()) throw new Error('Secure storage is unavailable on this device.');
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'question', title: 'Import saved SSH credentials',
+        message: `Import ${count} saved SSH connection${count === 1 ? '' : 's'}?`,
+        detail: `${passwords} saved sudo password${passwords === 1 ? '' : 's'} will be encrypted on this device.\n\n` +
+          'Matching connections and supplied passwords will be updated. Other saved connections will be kept. ' +
+          'Local servers will be added. Account credentials stay linked to their original account and API instance; sign in to that account to load its servers. ' +
+          'Sessions for changed connections will close.',
+        buttons: ['Cancel', 'Import credentials'], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (response !== 1) return { canceled: true };
+      requireIdle();
+      const previous = state;
+      const next = mergeCredentials(state, bundle, value => safeStorage.encryptString(value).toString('base64'));
+      const changed = [];
+      for (const { id } of bundle.local) {
+        if (previous.local.servers[id] && !sameConnection(previous.local.servers[id].profile, next.local.servers[id].profile)) changed.push(id);
+      }
+      for (const account of bundle.accounts) if (account.owner === owner) {
+        for (const { id } of account.profiles) {
+          if (previous.accounts[owner]?.profiles[id] && !sameConnection(previous.accounts[owner].profiles[id], next.accounts[owner].profiles[id])) changed.push(id);
+        }
+      }
+      state = next;
+      try { save(); }
+      catch (error) { state = previous; throw error; }
+      closeServerSessions(id => changed.includes(id));
+      return { count, local: localInventory(), account: { ...accountInventory(), invalidated: changed } };
+    } finally { credentialTransferPending = false; }
+  },
+  profile: ({ id, host, user, port, sudoPassword, removeSudoPassword, systemPrompt }) => {
     if (activeBatch) throw new Error('Wait for the batch to finish before changing profiles.');
     const item = server(id);
     if (item.local) throw new Error('Edit the local server to change its SSH profile.');
-    const profile = { host, user, port, inventoryAddress: item.ip_address };
+    const profile = { host, user, port, inventoryAddress: item.ip_address, systemPrompt: normalizeSystemPrompt(systemPrompt) };
     profileArgs(profile);
     const profiles = account().profiles;
     const previous = profiles[id];
@@ -679,7 +774,7 @@ const actions = {
     }
     return publicProfile(profile);
   },
-  saveLocalServer: ({ id, title, host, user, port, sudoPassword, removeSudoPassword }) => {
+  saveLocalServer: ({ id, title, host, user, port, sudoPassword, removeSudoPassword, systemPrompt }) => {
     if (activeBatch && id) throw new Error('Wait for the batch to finish before editing this server.');
     if (id && (!isLocalId(id) || !state.local.servers[id])) throw new Error('Local server is unavailable.');
     title = typeof title === 'string' ? title.trim() : '';
@@ -688,7 +783,8 @@ const actions = {
       throw new Error('Enter a valid SSH profile.');
     }
     host = host.trim();
-    const profile = { host, user: user.trim(), port: port.trim(), inventoryAddress: host };
+    const profile = { host, user: user.trim(), port: port.trim(), inventoryAddress: host,
+      systemPrompt: normalizeSystemPrompt(systemPrompt) };
     profileArgs(profile);
     id ||= 'local:' + randomUUID();
     const servers = state.local.servers;
@@ -696,7 +792,8 @@ const actions = {
     const connectionChanged = previous && !sameConnection(previous.profile, profile);
     withSudoPassword(profile, previous?.profile, sudoPassword, removeSudoPassword);
     servers[id] = { item: { id, title, ip_address: host, local: true },
-      profile: previous && !connectionChanged && !sudoPassword && removeSudoPassword !== 'on' ? previous.profile : profile };
+      profile: previous && !connectionChanged && previous.profile.systemPrompt === profile.systemPrompt &&
+        !sudoPassword && removeSudoPassword !== 'on' ? previous.profile : profile };
     try { save(); }
     catch (error) {
       if (previous) servers[id] = previous;
@@ -897,16 +994,19 @@ const actions = {
     return true;
   },
   chats: ({ chats }) => { state.chats = chats; save(); },
-  saveModelSettings: ({ baseUrl, defaultModelId }) => {
+  saveModelSettings: ({ baseUrl, defaultModelId, systemPrompt }) => {
     if (typeof defaultModelId !== 'string') throw new Error('Enter a valid model ID.');
     const nextBaseUrl = typeof baseUrl === 'string' && !baseUrl.trim() ? '' : normalizeModelBaseUrl(baseUrl);
     const nextModelId = defaultModelId.trim();
-    const previous = { modelBaseUrl: state.modelBaseUrl, defaultModelId: state.defaultModelId };
-    if (nextBaseUrl === (previous.modelBaseUrl ?? '') && nextModelId === (previous.defaultModelId ?? '')) {
+    const nextPrompt = normalizeSystemPrompt(systemPrompt) || defaultSystemPrompt;
+    const previous = { modelBaseUrl: state.modelBaseUrl, defaultModelId: state.defaultModelId, systemPrompt: state.systemPrompt };
+    if (nextBaseUrl === (previous.modelBaseUrl ?? '') && nextModelId === (previous.defaultModelId ?? '') &&
+        nextPrompt === (previous.systemPrompt || defaultSystemPrompt)) {
       return modelSettings();
     }
     state.modelBaseUrl = nextBaseUrl || undefined;
     state.defaultModelId = nextModelId || undefined;
+    state.systemPrompt = nextPrompt === defaultSystemPrompt ? undefined : nextPrompt;
     try { save(); }
     catch (error) { Object.assign(state, previous); throw error; }
     return modelSettings();
@@ -977,11 +1077,10 @@ const actions = {
       }
       if (proposal.action === 'read') {
         const source = remotePath(proposal.path);
-        if (!await review('Read a file via SFTP', source + '\nRead and share up to 64 KiB with the local model.')) return 'Denied by operator.';
-        const bytes = await readRemote(profile, source, signal);
-        const excerpt = bytes.subarray(0, 65536);
-        if (excerpt.includes(0)) return 'This file contains binary data. Use SFTP download to save a copy.';
-        return { heading: source, output: excerpt.toString('utf8'), truncated: bytes.length > excerpt.length };
+        if (!await review('Read a file via SFTP', source + '\nRead and share up to ' + chatFileLimitLabel +
+          ' with the local model. The file must fit within the model’s context window.')) return 'Denied by operator.';
+        const bytes = await readRemote(profile, source, signal, chatFileLimit);
+        return fileReadResult(source, bytes);
       }
       if (proposal.action === 'download') {
         const source = remotePath(proposal.path);
@@ -1032,7 +1131,7 @@ const actions = {
         const result = await ssh(profile, command, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]), limit: 64000 });
         const output = result.stdout && result.stderr && !result.stdout.endsWith('\n')
           ? result.stdout + '\n' + result.stderr : result.stdout + result.stderr;
-        return { heading: 'Exit ' + result.code, output };
+        return { heading: 'Exit ' + result.code, output, command };
       }
       throw new Error('Unsupported proposal.');
     } catch (error) {
@@ -1043,7 +1142,7 @@ const actions = {
       throw error;
     }
   }, scripts(Boolean(payload.serverId && !isLocalId(payload.serverId) && owner)).map(({ id, name, kind }) => ({ id, name, kind })),
-  modelSettings()),
+  modelSettings(payload.serverId)),
   stopChat: ({ id }) => stopChat(id)
 };
 

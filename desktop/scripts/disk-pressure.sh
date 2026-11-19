@@ -7,6 +7,10 @@ set -eu
 case $threshold in ''|*[!0-9]*) echo 'Set threshold to a percentage from 0 to 100.' >&2; exit 2 ;; esac
 [ "$threshold" -le 100 ] || exit 2
 
+printf '%s\n' 'Filesystem disk usage (human-readable)'
+timeout 10s df -h
+printf '\n'
+
 report=$(timeout 10s df -l --output=pcent,ipcent,avail,iavail,target)
 printf '%s\n' 'Local filesystems (available space in KiB)' "$report"
 pressured=$(printf '%s\n' "$report" | awk -v limit="$threshold" '

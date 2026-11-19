@@ -12,6 +12,8 @@ On Apple Silicon, run `pnpm build:mac` to build the locally signed app at
 
 Use **Add local server** to save an SSH host or alias on this device. Use **Connect transformable.app** to load your account servers. The app saves the latest signed-in account’s list when you sign in or refresh it. While signed out, open **Transformable Backup** to use those servers with their SSH profiles. Trust the host key in OpenSSH before connecting. Test batch updates on disposable Ubuntu hosts first.
 
+To copy saved SSH usernames and sudo passwords to another device, open **Settings → Export credentials**. Create a transfer password with at least 12 characters, then save the encrypted `.tcredentials` file. On the other device, open **Settings → Import credentials**, enter the transfer password, choose the file, and review the import. Imports add local servers and update matching connections. Other saved connections stay unchanged. Account credentials stay linked to their original account and API instance. Sign in to that account to load its servers. SSH keys and account sign-in sessions are not included.
+
 If **Connect to** fails, look for `[ssh-terminal]` lines in the terminal where you ran `pnpm start`. Each attempt logs profile validation or launch errors and the SSH process exit status. SSH output appears in the app's terminal. Use **New session** to open another SSH connection to the same server. Each group shows up to four sessions.
 
 ## Local chat

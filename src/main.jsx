@@ -5,8 +5,10 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { ChatContent, CodeBlock, TerminalOutput } from './ChatContent.jsx';
 import { ProcessMonitor } from './ProcessMonitor.jsx';
+import { CredentialTransfer } from './CredentialTransfer.jsx';
 import { ServerLogs } from './ServerLogs.jsx';
 import { TerminalAction } from './TerminalAction.jsx';
+import { commandReplay } from './chatRetry.js';
 import { highlightTerminal } from './highlightTerminal.js';
 import { terminalTheme } from './terminalTheme.js';
 import '@xterm/xterm/css/xterm.css';
@@ -39,7 +41,7 @@ function App() {
   const [companyName, setCompanyName] = useState('');
   const [apiOrigin, setApiOrigin] = useState('');
   const [defaultOrigin, setDefaultOrigin] = useState('');
-  const [modelSettings, setModelSettings] = useState({ baseUrl: '', defaultModelId: '' });
+  const [modelSettings, setModelSettings] = useState({ baseUrl: '', defaultModelId: '', systemPrompt: '' });
   const [accountProfiles, setAccountProfiles] = useState({});
   const [runs, setRuns] = useState([]);
   const [chats, setChats] = useState([]);
@@ -175,6 +177,12 @@ function App() {
           row.id === event.serverId ? { ...row, status: event.status, output: event.output } : row) } };
       });
       if (event.type === 'chatDelta') setDeltas(old => ({...old, [event.id]: event.text}));
+      if (event.type === 'chatProposal') setChats(old => old.map(chat => {
+        if (chat.id !== event.id) return chat;
+        const index = chat.messages.findLastIndex(message => message.role === 'user');
+        return { ...chat, messages: chat.messages.map((message, i) => i === index
+          ? { ...message, replay: event.replay } : message) };
+      }));
     });
   }, []);
   useEffect(() => {
@@ -237,16 +245,17 @@ function App() {
       chatId: session.chatId === chat.id ? '' : session.chatId,
       terminalChatId: session.terminalChatId === chat.id ? '' : session.terminalChatId })));
   }
-  async function send(message, model, targetChat = thread) {
+  async function send(message, model, targetChat = thread, replay) {
     const chat = targetChat || newChat(project, model);
+    if (busy[chat.id]) return;
     const messages = [...chat.messages, { role: 'user', content: message }];
     setChats(old => old.map(item => item.id === chat.id
       ? { ...item, messages, title: chat.messages.length ? chat.title : message.slice(0, 42) } : item));
     setBusy(old => ({ ...old, [chat.id]: true }));
     try {
-      const reply = await request('chat', { id: chat.id, serverId: chat.project, messages, model: chat.model });
+      const reply = await request('chat', { id: chat.id, serverId: chat.project, messages, model: chat.model, replay });
       setChats(old => old.map(item => item.id === chat.id
-        ? { ...item, messages: [...messages, { ...reply, role: 'assistant' }] } : item));
+        ? { ...item, messages: [...item.messages, { ...reply, role: 'assistant' }] } : item));
     } catch (error) { showError(error); }
     finally {
       setBusy(old => ({ ...old, [chat.id]: false }));
@@ -447,7 +456,7 @@ function App() {
       {error && <div className="notice" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={15}/></button></div>}
       {dashboardOpened && <Dashboard key={dashboardRevision} {...dashboard} visible={inDashboard}/>}
       {view === 'chat' && <Chat key={chatId || project || 'general'} thread={thread} server={server} busy={busy[chatId]}
-        delta={deltas[chatId]} send={send} chooseModel={chooseModel} modelSettings={modelSettings}/>}
+        delta={deltas[chatId]} send={(message, model, replay) => send(message, model, thread, replay)} chooseModel={chooseModel} modelSettings={modelSettings}/>}
       {view === 'scripts' && script && <ScriptView key={script.id} script={script} sourceLimit={scriptSourceLimit}
         onSave={setScriptId} runner={scriptRunner(script)}/>}
       {view === 'new-script' && <ScriptView key="new-script" sourceLimit={scriptSourceLimit}
@@ -516,7 +525,7 @@ function App() {
             hasChat={Boolean(terminalChat)} newChat={() => newTerminalChat(item)}
             chat={terminalChat && <Chat key={terminalChat.id} compact thread={terminalChat}
               server={servers.find(server => server.id === item.serverId)} busy={busy[terminalChat.id]}
-              delta={deltas[terminalChat.id]} send={(message, model) => send(message, model, terminalChat)}
+              delta={deltas[terminalChat.id]} send={(message, model, replay) => send(message, model, terminalChat, replay)}
               chooseModel={model => chooseModel(model, terminalChat.id)} modelSettings={modelSettings}/>}
             close={() => closeTerminal(item)}/>;
         })}
@@ -530,6 +539,10 @@ function App() {
       light={light} theme={setLight} login={login} apiOrigin={apiOrigin} defaultOrigin={defaultOrigin}
       modelSettings={modelSettings} saveModelSettings={async values => {
         setModelSettings(await request('saveModelSettings', values));
+      }}
+      importCredentials={result => {
+        setLocal(result.local);
+        applyAccountInventory(result.account);
       }}
       disconnect={signedIn ? disconnect : undefined}
       saveProfile={async values => {
@@ -731,13 +744,24 @@ function ScriptReview({ review, showError }) {
   const [submitting, setSubmitting] = useState(false);
   const [preflightEnabled, setPreflightEnabled] = useState(Boolean(review.preflight?.enabled));
   useEffect(() => {
-    dialog.current.showModal();
+    const element = dialog.current;
+    element.showModal();
     deny.current.focus();
+    return () => element.close();
   }, []);
   async function decide(accepted) {
     setSubmitting(true);
+    // Release the modal's focus trap before approval can open a terminal.
+    dialog.current.close();
     try { await request('decideScript', { id: review.id, accepted, preflightEnabled }); }
-    catch (error) { showError(error); setSubmitting(false); }
+    catch (error) {
+      showError(error);
+      setSubmitting(false);
+      if (dialog.current?.isConnected) {
+        dialog.current.showModal();
+        deny.current.focus();
+      }
+    }
   }
   return <dialog className="script-review" ref={dialog} aria-labelledby="review-title" onCancel={event => {
     event.preventDefault();
@@ -761,6 +785,29 @@ function ScriptReview({ review, showError }) {
       </button>
     </div>
   </dialog>;
+}
+
+function ChatCopyButton({ text, label }) {
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState('');
+  const timeout = useRef(null);
+  useEffect(() => () => clearTimeout(timeout.current), []);
+  async function copy() {
+    setError('');
+    try {
+      await request('terminalCopy', { text });
+      setCopied(true);
+      clearTimeout(timeout.current);
+      timeout.current = setTimeout(() => setCopied(false), 1500);
+    } catch (error) { setError(error.message); }
+  }
+  return <div className="chat-copy">
+    <TerminalAction label={copied ? 'Copied to clipboard' : label} title={copied ? 'Copied' : label}
+      onClick={copy} disabled={!text}>
+      {copied ? <Check size={16}/> : <Copy size={16}/>}
+    </TerminalAction>
+    {error && <small role="alert">{error}</small>}
+  </div>;
 }
 
 function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings, compact }) {
@@ -796,17 +843,36 @@ function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings, c
     setMessage('');
   }
   const empty = !thread?.messages.length;
+  const transcript = (thread?.messages || []).map(item =>
+    `${item.role === 'user' ? 'You' : 'Assistant'}\n${item.content}`).join('\n\n');
   return <section className={'chat ' + (empty ? 'empty ' : '') + (compact ? 'compact-chat' : '')}>
+    {!empty && <div className="chat-toolbar">
+      <ChatCopyButton text={transcript + (busy && delta ? `\n\nAssistant\n${delta}` : '')} label="Copy chat thread"/>
+    </div>}
     <div className="conversation">
       {empty ? <div className="welcome"><span className="welcome-icon">{server ? <Server size={30}/> : <Box size={30}/>}</span>
         <h1>{server ? 'Work on ' + server.title : 'What can I help with?'}</h1>
         <p>{server ? 'Ask about this server, share context, or review a proposed action.' : 'Start a conversation or open a server from the sidebar.'}</p>
         <div className="suggestions">{(server ? ['Check server uptime', 'Review disk usage'] : ['Plan a server update', 'Explain an SSH error']).map(prompt =>
           <button key={prompt} onClick={() => setMessage(prompt)}>{prompt}<ArrowRight size={14}/></button>)}</div>
-      </div> : <div className="messages">{thread.messages.map((item, index) => <article key={index} className={item.role}>
+      </div> : <div className="messages">{thread.messages.map((item, index) => {
+        const replay = commandReplay(item);
+        return <article key={index} className={item.role}>
         <b>{item.role === 'user' ? 'You' : 'Assistant'}</b>
         {item.role === 'assistant' ? <ChatContent content={item.content} code={item.code}/> : <div>{item.content}</div>}
-      </article>)}
+          <div className="chat-message-actions">
+            {(item.role === 'user' || replay || thread.messages.slice(0, index).some(message => message.role === 'user')) &&
+              <TerminalAction label={replay ? 'Rerun command' : item.role === 'user' ? 'Resend message' : 'Retry reply'}
+                disabled={busy} onClick={() => {
+                  const prompt = replay ? 'Rerun command:\n' + replay.command : item.role === 'user' ? item.content
+                    : thread.messages.slice(0, index).findLast(message => message.role === 'user').content;
+                  send(prompt, model, replay || undefined);
+                }}>
+                <RotateCw size={16}/>
+              </TerminalAction>}
+            <ChatCopyButton text={item.content} label="Copy message"/>
+          </div>
+      </article>; })}
         {busy && <article className="assistant"><b>Assistant</b><ChatContent content={delta || 'Waiting for response…'}/></article>}
         <span ref={end}/></div>}
     </div>
@@ -871,6 +937,7 @@ function LocalServerDialog({ close, server, profile, save, remove, removeOnly })
       <label>SSH user (optional)<input name="user" defaultValue={profile?.user} disabled={saving}/></label>
       <label>SSH port (optional)<input name="port" type="number" min="1" max="65535" defaultValue={profile?.port} disabled={saving}/></label>
       <SudoPasswordFields saved={profile?.hasSudoPassword} disabled={saving}/>
+      <ServerPromptField profile={profile} disabled={saving}/>
       <p>Saved on this device. The target must already be trusted in OpenSSH known hosts.</p>
     </>}
     {error && <div className="notice" role="alert">{error}</div>}
@@ -885,10 +952,20 @@ function LocalServerDialog({ close, server, profile, save, remove, removeOnly })
   </form></div>;
 }
 
+function ServerPromptField({ profile, disabled }) {
+  return <label>Custom model prompt (optional)
+    <textarea name="systemPrompt" rows={5} maxLength={16000} defaultValue={profile?.systemPrompt || ''}
+      placeholder="Use the default model prompt" disabled={disabled}/>
+    <span className="muted">Replaces the default prompt for chats attached to this server. Leave blank to use the default. Action and approval instructions are always included.</span>
+  </label>;
+}
+
 function SettingsDialog({ type, close, server, profile, light, theme, login, apiOrigin, defaultOrigin, disconnect, saveProfile,
-  modelSettings, saveModelSettings }) {
+  modelSettings, saveModelSettings, importCredentials }) {
   const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [working, setSaving] = useState(false);
+  const [transferring, setTransferring] = useState(false);
+  const saving = working || transferring;
   const [instance, setInstance] = useState(apiOrigin && apiOrigin !== defaultOrigin ? 'self-hosted' : 'cloud');
   const [baseUrl, setBaseUrl] = useState(modelSettings.baseUrl);
   const [modelOptions, setModelOptions] = useState([]);
@@ -903,13 +980,14 @@ function SettingsDialog({ type, close, server, profile, light, theme, login, api
   }, [type, modelSettings.baseUrl]);
   async function submit(event) {
     event.preventDefault();
+    if (saving) return;
     setSaving(true);
     const values = Object.fromEntries(new FormData(event.currentTarget));
     try {
       if (type === 'login') await login({ ...values, rememberMe: values.rememberMe === 'on' });
       else if (type === 'ssh') await saveProfile(values);
       else {
-        await saveModelSettings({ baseUrl: values.baseUrl, defaultModelId: values.defaultModelId });
+        await saveModelSettings({ baseUrl: values.baseUrl, defaultModelId: values.defaultModelId, systemPrompt: values.systemPrompt });
         theme(values.theme === 'light');
       }
       close();
@@ -942,10 +1020,12 @@ function SettingsDialog({ type, close, server, profile, light, theme, login, api
       <label>SSH user (optional with alias)<input name="user" defaultValue={profile ? profile.user : 'forge'}/></label>
       <label>Port (optional with alias)<input name="port" type="number" min="1" max="65535" defaultValue={profile?.port}/></label>
       <SudoPasswordFields saved={profile?.hasSudoPassword} disabled={saving}/>
+      <ServerPromptField profile={profile} disabled={saving}/>
       <p>The target must already be trusted in OpenSSH known hosts.</p>
     </>}
     {type === 'settings' && <>
-      <label>Theme<select name="theme" defaultValue={light ? 'light' : 'dark'}><option value="dark">Dark</option><option value="light">Light</option></select></label>
+      <CredentialTransfer request={request} disabled={saving} setBusy={setTransferring} imported={importCredentials}/>
+      <label>Theme<select name="theme" disabled={saving} defaultValue={light ? 'light' : 'dark'}><option value="dark">Dark</option><option value="light">Light</option></select></label>
       <label>LM Studio API base URL<input name="baseUrl" type="url" value={baseUrl} onChange={event => setBaseUrl(event.target.value)}
         placeholder="http://127.0.0.1:1234/v1" aria-describedby="model-base-url-hint" disabled={saving}/>
         <span id="model-base-url-hint" className="muted">Leave blank to use OPENAI_BASE_URL or the default shown above.</span>
@@ -957,6 +1037,10 @@ function SettingsDialog({ type, close, server, profile, light, theme, login, api
       <datalist id="default-chat-models">
         {baseUrl.trim() === modelSettings.baseUrl && modelOptions.map(id => <option key={id} value={id}/>)}
       </datalist>
+      <label>Default model prompt
+        <textarea name="systemPrompt" rows={6} maxLength={16000} defaultValue={modelSettings.systemPrompt} disabled={saving}/>
+        <span className="muted">Used unless a server has a custom prompt. Leave blank to restore the built-in default. Action and approval instructions are always included.</span>
+      </label>
       {disconnect && <>
         <label>Connected API<input value={apiOrigin} readOnly/></label>
         <button type="button" className="nav" disabled={saving} onClick={() => leave(true)}><Server size={16}/> Switch API instance</button>
