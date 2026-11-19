@@ -12,6 +12,7 @@ const { reboot } = require('./reboot.cjs');
 const { chat, stopChat, listModels, defaultModel, normalizeModelBaseUrl } = require('./chat.cjs');
 const { signInDashboard, clearDashboardCookies } = require('./dashboard.cjs');
 const { startProcessMonitor } = require('./process-monitor.cjs');
+const { detectLogs, readLog, readLogWithPassword, createLogRecorder } = require('./server-logs.cjs');
 
 // Keep the existing state directory when changing the displayed app name.
 app.setPath('userData', app.getPath('userData'));
@@ -33,6 +34,7 @@ let pendingRequests = 0;
 let loginPending = false;
 let disconnectPending = false;
 let processMonitor;
+let logRecorder;
 let inventoryRefresh;
 let restoreLogin;
 let companyName = '';
@@ -154,6 +156,12 @@ function withSudoPassword(profile, previous, password, remove) {
   }
   return profile;
 }
+function savedSudoPassword(profile) {
+  if (!profile.encryptedSudoPassword) throw new Error('Save a sudo password in this server’s SSH settings and try again.');
+  if (!secureStorageAvailable()) throw new Error('Secure storage is unavailable on this device.');
+  try { return safeStorage.decryptString(Buffer.from(profile.encryptedSudoPassword, 'base64')); }
+  catch { throw new Error('The saved sudo password could not be read. Save it again in the server settings.'); }
+}
 function rememberedLoginPath() {
   return path.join(app.getPath('userData'), 'remembered-login');
 }
@@ -260,11 +268,15 @@ function connection(id) {
   if (profile.inventoryAddress !== item.ip_address) throw new Error('Inventory address changed. Review the SSH profile.');
   return { item, profile };
 }
+function logScope(item) {
+  return { id: item.id, owner: item.local ? '' : owner };
+}
 function stopProcessMonitor() {
   processMonitor?.stop();
   processMonitor = undefined;
 }
 function closeServerSessions(matches) {
+  logRecorder?.stopMatching(scope => matches(scope.id));
   if (processMonitor && matches(processMonitor.serverId)) stopProcessMonitor();
   for (const [terminalId, { terminal, serverId }] of terminals) {
     if (matches(serverId)) {
@@ -320,6 +332,22 @@ async function reviewServerAction(target, message, source, signal, options = { p
     throw new Error('SSH profile changed. Review a new proposal.');
   }
   return accepted;
+}
+async function readLogWithSudoFallback(target, file) {
+  try { return await readLog(target.profile, file, { signal: AbortSignal.timeout(20000) }); }
+  catch (error) {
+    if (error.code !== 'SFTP_REMOTE_PERMISSION_DENIED') throw error;
+  }
+  const approved = await reviewServerAction(target, 'Open this log with sudo',
+    'Remote path\n' + file + '\n\nAllow one read. If elevated SFTP is unavailable, the app will use the saved sudo password for a one-time SSH read.',
+    AbortSignal.timeout(120000), { plainText: true, approvalLabel: 'Allow sudo once' });
+  if (!approved) throw new Error('Elevated SFTP access was declined.');
+  try { return await readLog(target.profile, file, { elevated: true, signal: AbortSignal.timeout(20000) }); }
+  catch (error) {
+    if (error.code !== 'SFTP_SUDO_AUTH_REQUIRED') throw error;
+    if (connection(target.item.id).profile !== target.profile) throw new Error('SSH profile changed. Review a new proposal.');
+    return readLogWithPassword(target.profile, file, savedSudoPassword(target.profile));
+  }
 }
 function reviewScript(message, source, signal, options = {}) {
   signal?.throwIfAborted();
@@ -625,6 +653,7 @@ const actions = {
       forgetLogin();
       token = undefined;
       companyName = '';
+      logRecorder.stopMatching(scope => Boolean(scope.owner));
     } finally {
       disconnectPending = false;
     }
@@ -644,6 +673,9 @@ const actions = {
       if (previous) profiles[id] = previous;
       else delete profiles[id];
       throw error;
+    }
+    if (previous && !sameConnection(previous, profile)) {
+      logRecorder.stopMatching(scope => scope.id === item.id);
     }
     return publicProfile(profile);
   },
@@ -695,8 +727,17 @@ const actions = {
   remoteList: async ({ id, directory }) => {
     const target = connection(id);
     directory = directory === '.' ? directory : remotePath(directory);
-    return remoteList(target.profile, directory);
+    return remoteList(target.profile, directory, AbortSignal.timeout(20000));
   },
+  detectLogs: ({ id }) => detectLogs(connection(id).profile),
+  readLog: ({ id, file }) => readLogWithSudoFallback(connection(id), remotePath(file)),
+  listLogRecordings: ({ id }) => logRecorder.list(logScope(server(id))),
+  startLogRecording: ({ id, file }) => {
+    const target = connection(id);
+    logRecorder.start(logScope(target.item), target.profile, file);
+  },
+  stopLogRecording: ({ id, recordingId }) => logRecorder.stop(logScope(server(id)), recordingId),
+  copyLogRecording: ({ id, recordingId }) => clipboard.writeText(logRecorder.copyText(logScope(server(id)), recordingId)),
   transfer: async ({ id, transferId, direction, local, remote }) => {
     const target = connection(id);
     if (direction !== 'upload' && direction !== 'download') throw new Error('Invalid transfer direction.');
@@ -778,11 +819,7 @@ const actions = {
     if (!session?.sudoPrompt || session.sudoPrompt !== prompt) throw new Error('This sudo prompt is no longer active.');
     const { profile } = connection(session.serverId);
     if (!sameConnection(session.profile, profile)) throw new Error('The SSH profile changed. Reopen the terminal to use its saved password.');
-    if (!profile.encryptedSudoPassword) throw new Error('Save a sudo password in this server’s settings first.');
-    if (!secureStorageAvailable()) throw new Error('Secure storage is unavailable on this device.');
-    let password;
-    try { password = safeStorage.decryptString(Buffer.from(profile.encryptedSudoPassword, 'base64')); }
-    catch { throw new Error('The saved sudo password could not be read. Save it again in the server settings.'); }
+    const password = savedSudoPassword(profile);
     setSudoPrompt(terminalId, session, null);
     session.terminal.write(password + '\r');
   },
@@ -882,113 +919,129 @@ const actions = {
     } catch (error) { return { model: defaultModel([], defaultModelId), models: [], error: error.message }; }
   },
   chat: payload => chat(payload, publish, async (proposal, signal) => {
-    const includeAccount = Boolean(payload.serverId && !isLocalId(payload.serverId) && owner);
-    if (proposal.action === 'readScript' || proposal.action === 'editScript') {
-      if (payload.serverId) server(payload.serverId);
-      const current = findScript(proposal.id, includeAccount);
-      if (proposal.action === 'readScript') {
-        const accepted = await reviewScript('Read ' + current.name + ' and share it with the local model?', current.source, signal);
+    let reviewStarted = false;
+    const reviewLibrary = (...args) => {
+      reviewStarted = true;
+      return reviewScript(...args);
+    };
+    try {
+      const includeAccount = Boolean(payload.serverId && !isLocalId(payload.serverId) && owner);
+      if (proposal.action === 'readScript' || proposal.action === 'editScript') {
+        if (payload.serverId) server(payload.serverId);
+        const current = findScript(proposal.id, includeAccount);
+        if (proposal.action === 'readScript') {
+          const accepted = await reviewLibrary('Read ' + current.name + ' and share it with the local model?', current.source, signal);
+          signal.throwIfAborted();
+          return accepted
+            ? { heading: current.name, output: current.source, language: 'bash' }
+            : 'Script read denied.';
+        }
+        const name = current.kind === 'update' ? current.name.replace(/\.sh$/, '-custom.sh') : current.name;
+        const next = suggestedScript(name, proposal.source);
+        const accepted = await reviewLibrary('Save changes to ' + next.name + '?', next.source, signal,
+          { previousSource: current.source, approvalLabel: current.kind === 'update' ? 'Save edited copy' : 'Approve changes' });
         signal.throwIfAborted();
-        return accepted
-          ? { heading: current.name, output: current.source, language: 'bash' }
-          : 'Script read denied.';
+        if (!accepted) return 'Script update denied.';
+        const updated = editScript(current, next.name, next.source, includeAccount);
+        return 'Saved ' + updated.name + '.\nScript ID: ' + updated.id;
       }
-      const name = current.kind === 'update' ? current.name.replace(/\.sh$/, '-custom.sh') : current.name;
-      const next = suggestedScript(name, proposal.source);
-      const accepted = await reviewScript('Save changes to ' + next.name + '?', next.source, signal,
-        { previousSource: current.source, approvalLabel: current.kind === 'update' ? 'Save edited copy' : 'Approve changes' });
+      if (proposal.action === 'addScript') {
+        if (payload.serverId) server(payload.serverId);
+        const scope = includeAccount ? account() : state;
+        const script = suggestedScript(proposal.name, proposal.source);
+        if (scope.scripts?.[script.id]) return script.name + ' is already saved.\nScript ID: ' + script.id;
+        const accepted = await reviewLibrary('Save ' + script.name + ' to Scripts?', script.source, signal);
+        signal.throwIfAborted();
+        if (!accepted) return 'Script save denied.';
+        retainScript(script, scope);
+        return 'Saved ' + script.name + ' to Scripts.\nScript ID: ' + script.id;
+      }
+      const connectionTarget = connection(payload.serverId);
+      const { item, profile } = connectionTarget;
+      const target = targetName(connectionTarget);
+      const review = (message, details, options) => {
+        reviewStarted = true;
+        return reviewServerAction(connectionTarget, message, details, signal, options);
+      };
+      if (proposal.action === 'runScript') {
+        const script = scripts(includeAccount).find(script => script.kind === 'saved' && script.id === proposal.id);
+        if (!script) throw new Error('Choose a saved script from Scripts.');
+        const plan = scriptPreflight(script);
+        const approved = await review('Run ' + script.name, script.source, { terminalOnly: script.id !== rebootScript.id,
+          preflight: plan && { mode: plan.mode, description: plan.description,
+            enabled: plan.defaultEnabled, selectable: plan.mode === 'optional' } });
+        if (!approved) return 'Script run denied.';
+        const result = await runSavedScript(script, { item, profile }, includeAccount, signal,
+          { chatId: payload.id, preflight: approved.preflightEnabled ? plan : null });
+        return { heading: script.name + ' on ' + target + '\n' + result.status, output: result.output };
+      }
+      if (proposal.action === 'read') {
+        const source = remotePath(proposal.path);
+        if (!await review('Read a file via SFTP', source + '\nRead and share up to 64 KiB with the local model.')) return 'Denied by operator.';
+        const bytes = await readRemote(profile, source, signal);
+        const excerpt = bytes.subarray(0, 65536);
+        if (excerpt.includes(0)) return 'This file contains binary data. Use SFTP download to save a copy.';
+        return { heading: source, output: excerpt.toString('utf8'), truncated: bytes.length > excerpt.length };
+      }
+      if (proposal.action === 'download') {
+        const source = remotePath(proposal.path);
+        const destination = await dialog.showSaveDialog(window, { title: 'Download from ' + target, defaultPath: path.basename(source) });
+        if (destination.canceled || !await review('Download a file via SFTP',
+          'From the server\n' + source + '\n\nTo this Mac\n' + destination.filePath + '\n\nThe destination may be replaced.')) return 'Denied by operator.';
+        await transferFile(profile, 'download', destination.filePath, source, { signal });
+        return 'Downloaded to the operator’s chosen location.';
+      }
+      if (proposal.action === 'create' || proposal.action === 'update') {
+        const destination = remotePath(proposal.path);
+        if (typeof proposal.content !== 'string' || proposal.content.length > 12000) throw new Error('File proposals support up to 12,000 characters of text.');
+        let previous;
+        if (proposal.action === 'update') {
+          if (!await review('Read the current file via SFTP', destination + '\nThe snapshot stays in the app.')) return 'Denied by operator.';
+          const metadata = await remoteMetadata(profile, destination, signal);
+          const contents = await readRemote(profile, destination, signal);
+          if (contents.length > 12000 || contents.includes(0)) throw new Error('File update review supports small text files.');
+          previous = { metadata, contents };
+        }
+        const preview = destination + '\n\n' + (previous ? 'Current contents:\n' + previous.contents.toString('utf8') + '\n\n' : '') + 'Proposed contents:\n' + proposal.content;
+        if (!await review(proposal.action === 'create' ? 'Create a file via SFTP' : 'Replace a file via SFTP', preview)) return 'Denied by operator.';
+        await withTemp(async temporary => {
+          await fsp.writeFile(temporary, proposal.content, { mode: 0o600 });
+          await transferFile(profile, 'upload', temporary, destination, { signal, exclusive: !previous, previous });
+        });
+        return 'Saved ' + destination;
+      }
+      if (proposal.action === 'command') {
+        const commands = { uptime: 'uptime', disk: 'df -h', memory: 'free -h', os: 'cat /etc/os-release' };
+        if (typeof proposal.command !== 'string' || !proposal.command.trim() ||
+            Buffer.byteLength(proposal.command) > 12000) {
+          throw new Error('The command must contain between 1 and 12,000 bytes of shell source.');
+        }
+        if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(proposal.command)) {
+          throw new Error('The command contains control characters that cannot be displayed in the review.');
+        }
+        if (!Object.hasOwn(commands, proposal.command)) {
+          if (!await review('Run a command', proposal.command, {
+            sourceLabel: 'Shell command', approvalLabel: 'Approve and open SSH terminal',
+            detail: 'Answer any prompts in the SSH terminal. The terminal stays open after the command exits.'
+          })) return 'Denied by operator.';
+          startRunTerminal(item, proposal.command, 'Chat command', { chatId: payload.id });
+          return 'Opened SSH terminal on ' + target + '.';
+        }
+        const command = commands[proposal.command];
+        if (!await review('Run a command', command, { sourceLabel: 'Shell command' })) return 'Denied by operator.';
+        const result = await ssh(profile, command, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]), limit: 64000 });
+        const output = result.stdout && result.stderr && !result.stdout.endsWith('\n')
+          ? result.stdout + '\n' + result.stderr : result.stdout + result.stderr;
+        return { heading: 'Exit ' + result.code, output };
+      }
+      throw new Error('Unsupported proposal.');
+    } catch (error) {
       signal.throwIfAborted();
-      if (!accepted) return 'Script update denied.';
-      const updated = editScript(current, next.name, next.source, includeAccount);
-      return 'Saved ' + updated.name + '.\nScript ID: ' + updated.id;
+      // Before review, only proposal validation and local lookups have run.
+      // Once review starts, failures may follow execution and must not be retried.
+      if (!reviewStarted) error.proposalNotExecuted = true;
+      throw error;
     }
-    if (proposal.action === 'addScript') {
-      if (payload.serverId) server(payload.serverId);
-      const scope = includeAccount ? account() : state;
-      const script = suggestedScript(proposal.name, proposal.source);
-      if (scope.scripts?.[script.id]) return script.name + ' is already saved.\nScript ID: ' + script.id;
-      const accepted = await reviewScript('Save ' + script.name + ' to Scripts?', script.source, signal);
-      signal.throwIfAborted();
-      if (!accepted) return 'Script save denied.';
-      retainScript(script, scope);
-      return 'Saved ' + script.name + ' to Scripts.\nScript ID: ' + script.id;
-    }
-    const connectionTarget = connection(payload.serverId);
-    const { item, profile } = connectionTarget;
-    const target = targetName(connectionTarget);
-    const review = (message, details, options) => reviewServerAction(connectionTarget, message, details, signal, options);
-    if (proposal.action === 'runScript') {
-      const script = scripts(includeAccount).find(script => script.kind === 'saved' && script.id === proposal.id);
-      if (!script) throw new Error('Choose a saved script from Scripts.');
-      const plan = scriptPreflight(script);
-      const approved = await review('Run ' + script.name, script.source, { terminalOnly: script.id !== rebootScript.id,
-        preflight: plan && { mode: plan.mode, description: plan.description,
-          enabled: plan.defaultEnabled, selectable: plan.mode === 'optional' } });
-      if (!approved) return 'Script run denied.';
-      const result = await runSavedScript(script, { item, profile }, includeAccount, signal,
-        { chatId: payload.id, preflight: approved.preflightEnabled ? plan : null });
-      return { heading: script.name + ' on ' + target + '\n' + result.status, output: result.output };
-    }
-    if (proposal.action === 'read') {
-      const source = remotePath(proposal.path);
-      if (!await review('Read a file via SFTP', source + '\nRead and share up to 64 KiB with the local model.')) return 'Denied by operator.';
-      const bytes = await readRemote(profile, source, signal);
-      const excerpt = bytes.subarray(0, 65536);
-      if (excerpt.includes(0)) return 'This file contains binary data. Use SFTP download to save a copy.';
-      return { heading: source, output: excerpt.toString('utf8'), truncated: bytes.length > excerpt.length };
-    }
-    if (proposal.action === 'download') {
-      const source = remotePath(proposal.path);
-      const destination = await dialog.showSaveDialog(window, { title: 'Download from ' + target, defaultPath: path.basename(source) });
-      if (destination.canceled || !await review('Download a file via SFTP',
-        'From the server\n' + source + '\n\nTo this Mac\n' + destination.filePath + '\n\nThe destination may be replaced.')) return 'Denied by operator.';
-      await transferFile(profile, 'download', destination.filePath, source, { signal });
-      return 'Downloaded to the operator’s chosen location.';
-    }
-    if (proposal.action === 'create' || proposal.action === 'update') {
-      const destination = remotePath(proposal.path);
-      if (typeof proposal.content !== 'string' || proposal.content.length > 12000) throw new Error('File proposals support up to 12,000 characters of text.');
-      let previous;
-      if (proposal.action === 'update') {
-        if (!await review('Read the current file via SFTP', destination + '\nThe snapshot stays in the app.')) return 'Denied by operator.';
-        const metadata = await remoteMetadata(profile, destination, signal);
-        const contents = await readRemote(profile, destination, signal);
-        if (contents.length > 12000 || contents.includes(0)) throw new Error('File update review supports small text files.');
-        previous = { metadata, contents };
-      }
-      const preview = destination + '\n\n' + (previous ? 'Current contents:\n' + previous.contents.toString('utf8') + '\n\n' : '') + 'Proposed contents:\n' + proposal.content;
-      if (!await review(proposal.action === 'create' ? 'Create a file via SFTP' : 'Replace a file via SFTP', preview)) return 'Denied by operator.';
-      await withTemp(async temporary => {
-        await fsp.writeFile(temporary, proposal.content, { mode: 0o600 });
-        await transferFile(profile, 'upload', temporary, destination, { signal, exclusive: !previous, previous });
-      });
-      return 'Saved ' + destination;
-    }
-    if (proposal.action === 'command') {
-      const commands = { uptime: 'uptime', disk: 'df -h', memory: 'free -h', os: 'cat /etc/os-release' };
-      if (typeof proposal.command !== 'string' || !proposal.command.trim() ||
-          Buffer.byteLength(proposal.command) > 12000) {
-        throw new Error('The command must contain between 1 and 12,000 bytes of shell source.');
-      }
-      if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(proposal.command)) {
-        throw new Error('The command contains control characters that cannot be displayed in the review.');
-      }
-      if (!Object.hasOwn(commands, proposal.command)) {
-        if (!await review('Run a command', proposal.command, {
-          sourceLabel: 'Shell command', approvalLabel: 'Approve and open SSH terminal',
-          detail: 'Answer any prompts in the SSH terminal. The terminal stays open after the command exits.'
-        })) return 'Denied by operator.';
-        startRunTerminal(item, proposal.command, 'Chat command', { chatId: payload.id });
-        return 'Opened SSH terminal on ' + target + '.';
-      }
-      const command = commands[proposal.command];
-      if (!await review('Run a command', command, { sourceLabel: 'Shell command' })) return 'Denied by operator.';
-      const result = await ssh(profile, command, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]), limit: 64000 });
-      const output = result.stdout && result.stderr && !result.stdout.endsWith('\n')
-        ? result.stdout + '\n' + result.stderr : result.stdout + result.stderr;
-      return { heading: 'Exit ' + result.code, output };
-    }
-    throw new Error('Unsupported proposal.');
   }, scripts(Boolean(payload.serverId && !isLocalId(payload.serverId) && owner)).map(({ id, name, kind }) => ({ id, name, kind })),
   modelSettings()),
   stopChat: ({ id }) => stopChat(id)
@@ -1029,6 +1082,8 @@ else app.whenReady().then(() => {
     app.setAboutPanelOptions({ iconPath });
   }
   storage = path.join(app.getPath('userData'), 'state.json');
+  logRecorder = createLogRecorder(path.join(app.getPath('userData'), 'log-recordings'),
+    id => publish('logRecordingsChanged', { id }));
   try { state = JSON.parse(fs.readFileSync(storage, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; state = { accounts: {}, chats: [] }; }
   state.local ??= { servers: {}, runs: [] };
@@ -1112,4 +1167,5 @@ else app.whenReady().then(() => {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   if (activeBatch) { event.preventDefault(); activeBatch.stopped = true; }
+  else logRecorder?.stopMatching(() => true);
 });

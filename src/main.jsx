@@ -1,10 +1,12 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpFromLine, Box, Check, ChevronDown, Copy, FileCode2, Flame, Folder, HardDrive, KeyRound, LayoutDashboard, Layers3, ListX, MessageSquare, Plus, RotateCw, Search, Server, Settings, Square, Terminal as TerminalIcon, Trash2, TriangleAlert, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpFromLine, Box, Check, ChevronDown, Copy, FileCode2, FileText, Flame, Folder, HardDrive, KeyRound, LayoutDashboard, Layers3, ListX, MessageSquare, Plus, RotateCw, Search, Server, Settings, Square, Terminal as TerminalIcon, Trash2, TriangleAlert, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { ChatContent, CodeBlock, TerminalOutput } from './ChatContent.jsx';
 import { ProcessMonitor } from './ProcessMonitor.jsx';
+import { ServerLogs } from './ServerLogs.jsx';
+import { TerminalAction } from './TerminalAction.jsx';
 import { highlightTerminal } from './highlightTerminal.js';
 import { terminalTheme } from './terminalTheme.js';
 import '@xterm/xterm/css/xterm.css';
@@ -25,7 +27,7 @@ function groupTerminals(terminals, selectedId) {
     terminals.slice(index * terminalsPerPage, (index + 1) * terminalsPerPage));
   return { page, pages, panes: pages[page] || [] };
 }
-const serverTabs = [['chat','Chat',MessageSquare],['terminal','Terminal',TerminalIcon],['processes','Processes',Activity],['files','Files',Folder],['updates','Updates',Layers3]];
+const serverTabs = [['chat','Chat',MessageSquare],['terminal','Terminal',TerminalIcon],['processes','Processes',Activity],['files','Files',Folder],['logs','Logs',FileText],['updates','Updates',Layers3]];
 const isLocalId = id => id.startsWith('local:');
 const serverTabKey = (owner, id) => `serverTab:${JSON.stringify([isLocalId(id) ? '' : owner, id])}`;
 
@@ -50,6 +52,8 @@ function App() {
   const [chatId, setChatId] = useState('');
   const [project, setProject] = useState('');
   const [view, setView] = useState('chat');
+  const [logSelections, setLogSelections] = useState({});
+  const [mountedLogsKey, setMountedLogsKey] = useState(null);
   const [filter, setFilter] = useState('');
   const [modal, setModal] = useState('');
   const [settingsServerId, setSettingsServerId] = useState('');
@@ -77,6 +81,12 @@ function App() {
   const profiles = { ...local.profiles, ...accountProfiles };
   const server = servers.find(item => item.id === project);
   const configured = Boolean(profiles[project] && profiles[project].inventoryAddress === server?.ip_address);
+  const logSelectionKey = server ? JSON.stringify([server.local ? '' : owner, project, server.ip_address]) : null;
+  const logsKey = server ? JSON.stringify([logSelectionKey, profiles[project]]) : null;
+  const logSelection = logSelections[logSelectionKey];
+  useEffect(() => {
+    setMountedLogsKey(previous => view === 'logs' || previous === logsKey ? logsKey : null);
+  }, [logsKey, view]);
   const settingsServer = servers.find(item => item.id === settingsServerId);
   const thread = chats.find(item => item.id === chatId);
   const script = scripts.find(item => item.id === scriptId);
@@ -210,23 +220,31 @@ function App() {
     setProject(id); setChatId(chat.id); openTab('chat', id);
     return chat;
   }
-  function chooseModel(model) {
-    setChats(old => old.map(item => item.id === thread.id ? { ...item, model } : item));
+  function chooseModel(model, id = thread?.id) {
+    setChats(old => old.map(item => item.id === id ? { ...item, model } : item));
+  }
+  function newTerminalChat(session) {
+    const chat = { id: makeId(), project: session.serverId, owner: isLocalId(session.serverId) ? '' : owner,
+      title: 'New chat', messages: [], model: '' };
+    setChats(old => [chat, ...old]);
+    setSessions(old => old.map(item => item.terminalId === session.terminalId ? { ...item, terminalChatId: chat.id } : item));
   }
   function removeChat(chat, siblings) {
     if (busy[chat.id] || !window.confirm(`Delete “${chat.title}” and its messages?`)) return;
     setChats(old => old.filter(item => item.id !== chat.id));
     setChatId(current => current === chat.id ? siblings.find(item => item.id !== chat.id)?.id || '' : current);
-    setSessions(old => old.map(session => session.chatId === chat.id ? { ...session, chatId: '' } : session));
+    setSessions(old => old.map(session => ({ ...session,
+      chatId: session.chatId === chat.id ? '' : session.chatId,
+      terminalChatId: session.terminalChatId === chat.id ? '' : session.terminalChatId })));
   }
-  async function send(message, model) {
-    const chat = thread || newChat(project, model);
+  async function send(message, model, targetChat = thread) {
+    const chat = targetChat || newChat(project, model);
     const messages = [...chat.messages, { role: 'user', content: message }];
     setChats(old => old.map(item => item.id === chat.id
       ? { ...item, messages, title: chat.messages.length ? chat.title : message.slice(0, 42) } : item));
     setBusy(old => ({ ...old, [chat.id]: true }));
     try {
-      const reply = await request('chat', { id: chat.id, serverId: project, messages, model: chat.model });
+      const reply = await request('chat', { id: chat.id, serverId: chat.project, messages, model: chat.model });
       setChats(old => old.map(item => item.id === chat.id
         ? { ...item, messages: [...messages, { ...reply, role: 'assistant' }] } : item));
     } catch (error) { showError(error); }
@@ -414,7 +432,7 @@ function App() {
       <button className="nav footer" disabled={!ready} onClick={() => setModal('settings')}><Settings size={16}/> Settings</button>
     </aside>
     <main>
-      <header>
+      <header className={inServer ? 'server-header' : undefined}>
         <div className="heading">{inDashboard ? <LayoutDashboard size={18}/> : inScripts ? <FileCode2 size={18}/> : view === 'fleet' || inFleetTerminal ? <Layers3 size={18}/> : server ? <Server size={18}/> : <MessageSquare size={18}/>}
           <span>{inDashboard ? 'Dashboard' : inScripts ? 'Scripts' : inFleetTerminal ? fleetTerminals[0]?.name || 'Fleet terminals' : view === 'fleet' ? 'Fleet Scripts' : server?.title || 'General chat'}</span>
           {inServer && <small className={configured ? 'connected' : ''}>{configured ? 'SSH profile set' : 'SSH setup required'}</small>}
@@ -438,7 +456,16 @@ function App() {
           setView(scripts.length ? 'scripts' : 'chat');
         }}
         onSave={id => { setScriptId(id); setView('scripts'); }}/>}
-      {view === 'files' && <Files key={JSON.stringify([project, server?.local ? profiles[project] : undefined])} server={server} home={home}/>}
+      {view === 'files' && server && <Files key={JSON.stringify([project, server.local ? profiles[project] : undefined])}
+        server={server} home={home} openLog={file => {
+          setLogSelections(previous => ({ ...previous, [logSelectionKey]: { file, fromFiles: true, launchId: makeId() } }));
+          openTab('logs');
+        }}/>}
+      {server && (view === 'logs' || mountedLogsKey === logsKey) && <ServerLogs key={JSON.stringify([logsKey, logSelection?.launchId])}
+        visible={view === 'logs'} initialLog={logSelection} onOpen={file => {
+          setLogSelections(previous => ({ ...previous, [logSelectionKey]: { ...previous[logSelectionKey], file, fromFiles: false } }));
+        }}
+        serverId={project} configured={configured} openSettings={openConnectionSettings} request={request} subscribe={bridge?.subscribe}/>}
       {view === 'processes' && server && <ProcessMonitor key={JSON.stringify([project, server.ip_address, profiles[project]])}
         serverId={project} configured={configured} openSettings={openConnectionSettings}
         request={request} subscribe={bridge?.subscribe}/>}
@@ -481,10 +508,16 @@ function App() {
       <div className="terminal-grid" hidden={!terminalGroup.panes.length} data-panes={terminalGroup.panes.length}>
         {sessions.map(item => {
           const { terminalId, number, name, title } = item;
+          const terminalChat = chats.find(chat => chat.id === item.terminalChatId);
           return <TerminalView key={terminalId} terminalId={terminalId} serverId={item.serverId}
             label={inFleetTerminal ? title : name || 'SSH ' + number}
             visible={terminalGroup.panes.includes(item)} autoFocus={terminalId === selectedTerminal}
             hasSudoPassword={profiles[item.serverId]?.hasSudoPassword} showError={showError}
+            hasChat={Boolean(terminalChat)} newChat={() => newTerminalChat(item)}
+            chat={terminalChat && <Chat key={terminalChat.id} compact thread={terminalChat}
+              server={servers.find(server => server.id === item.serverId)} busy={busy[terminalChat.id]}
+              delta={deltas[terminalChat.id]} send={(message, model) => send(message, model, terminalChat)}
+              chooseModel={model => chooseModel(model, terminalChat.id)} modelSettings={modelSettings}/>}
             close={() => closeTerminal(item)}/>;
         })}
       </div>
@@ -730,7 +763,7 @@ function ScriptReview({ review, showError }) {
   </dialog>;
 }
 
-function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings }) {
+function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings, compact }) {
   const [message, setMessage] = useState('');
   const [catalog, setCatalog] = useState(null);
   const [draftModel, setDraftModel] = useState('');
@@ -763,7 +796,7 @@ function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings })
     setMessage('');
   }
   const empty = !thread?.messages.length;
-  return <section className={'chat ' + (empty ? 'empty' : '')}>
+  return <section className={'chat ' + (empty ? 'empty ' : '') + (compact ? 'compact-chat' : '')}>
     <div className="conversation">
       {empty ? <div className="welcome"><span className="welcome-icon">{server ? <Server size={30}/> : <Box size={30}/>}</span>
         <h1>{server ? 'Work on ' + server.title : 'What can I help with?'}</h1>
@@ -950,21 +983,15 @@ function copyBufferText(buffer, cols) {
   return parts.join('').replace(/\n+$/, '');
 }
 
-function TerminalAction({ label, title = label, onClick, disabled, children }) {
-  return <span title={title}>
-    <button type="button" className="terminal-action" aria-label={label} onClick={onClick} disabled={disabled}>
-      {children}
-    </button>
-  </span>;
-}
-
-function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, hasSudoPassword, showError }) {
+function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, hasSudoPassword, showError, hasChat, newChat, chat }) {
   const host = useRef(null);
   const instance = useRef(null);
   const [sudoPrompt, setSudoPrompt] = useState(null);
   const [fillingSudo, setFillingSudo] = useState(false);
   const [rebooting, setRebooting] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [chatExpanded, setChatExpanded] = useState(false);
+  const chatPanelId = useId();
   const copiedTimeout = useRef(null);
   useEffect(() => {
     const terminal = new Terminal({ fontSize: 13, cursorBlink: true, theme: terminalTheme, allowProposedApi: true });
@@ -1046,6 +1073,13 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
         <TerminalAction label="Reboot server" onClick={reboot} disabled={rebooting}>
           <RotateCw size={16}/>
         </TerminalAction>
+        <TerminalAction label={chatExpanded ? 'Collapse chat' : hasChat ? 'Expand chat' : 'New chat'}
+          expanded={chatExpanded} controls={chatPanelId} onClick={() => {
+            if (!hasChat && !chatExpanded) newChat();
+            setChatExpanded(expanded => !expanded);
+          }}>
+          <MessageSquare size={16}/>
+        </TerminalAction>
         <TerminalAction onClick={copyOutput} label={copied ? 'Terminal output copied' : 'Copy all terminal output'}
           title={copied ? 'Copied' : 'Copy all terminal output'}>
           {copied ? <Check size={16}/> : <Copy size={16}/>}
@@ -1056,10 +1090,13 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
       </div>
     </div>
     <div className="terminal-host" ref={host}/>
+    <div id={chatPanelId} className="terminal-chat" hidden={!chatExpanded}>
+      {chat}
+    </div>
   </section>;
 }
 
-function Files({ server, home }) {
+function Files({ server, home, openLog }) {
   const [local, setLocal] = useState({directory: home, entries: []});
   const [remote, setRemote] = useState({directory: '.', entries: []});
   const [selection, setSelection] = useState({});
@@ -1067,12 +1104,15 @@ function Files({ server, home }) {
   const [transfers, setTransfers] = useState([]);
   const [split, setSplit] = useState(50);
   const splitRoot = useRef(null);
+  const selectedRemote = remote.entries.find(item => item.name === selection.remote);
   async function list(side, directory) {
     try {
       const value = await request(side === 'local' ? 'localList' : 'remoteList', { id: server.id, directory });
       (side === 'local' ? setLocal : setRemote)(value);
       setSelection(old => ({...old, [side]: ''})); setErrors(old => ({...old, [side]: ''}));
-    } catch (error) { setErrors(old => ({...old, [side]: error.message})); }
+    } catch (error) {
+      setErrors(old => ({ ...old, [side]: error.message }));
+    }
   }
   useEffect(() => { list('local', home); list('remote', '.'); }, []);
   useEffect(() => bridge?.subscribe(event => {
@@ -1117,13 +1157,18 @@ function Files({ server, home }) {
         <button type="button" aria-label="Parent directory" onClick={() => list(side, data.directory.split('/').slice(0,-1).join('/') || '/')}><ArrowUp size={15}/></button>
         <input aria-label={title + ' path'} name="path" defaultValue={data.directory}/><button>Go</button>
       </form>
-      <button className="transfer" disabled={!selection[side] || remote.directory === '.'} onClick={() => transfer(side, selection[side])}>{side === 'local' ? <ArrowUpFromLine size={15}/> : <ArrowDownToLine size={15}/>} {side === 'local' ? 'Upload →' : '← Download'}</button>
-      {errors[side] && <p className="notice">{errors[side]}</p>}
+      <div className="file-pane-actions">
+        <button className="transfer" disabled={!selection[side] || remote.directory === '.' || (side === 'remote' && selectedRemote?.kind !== '-')}
+          onClick={() => transfer(side, selection[side])}>{side === 'local' ? <ArrowUpFromLine size={15}/> : <ArrowDownToLine size={15}/>} {side === 'local' ? 'Upload →' : '← Download'}</button>
+        {side === 'remote' && <button className="transfer" disabled={!selectedRemote || remote.directory === '.'}
+          onClick={() => openLog(remote.directory.replace(/\/$/, '') + '/' + selectedRemote.name)}><FileText size={15}/> Open as log</button>}
+      </div>
+      {errors[side] && <div className="notice" role="alert">{errors[side]}</div>}
       <div className="file-list"><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>
         {[...data.entries].sort((a,b) => Number(b.kind === 'd') - Number(a.kind === 'd') || a.name.localeCompare(b.name)).map(item => <tr key={item.name} className={selection[side] === item.name ? 'selected' : ''}>
           <td><button draggable={item.kind === '-'} onDragStart={event => event.dataTransfer.setData('application/x-transformable-' + side, item.name)} onClick={() => {
             if (item.kind === 'd') list(side, data.directory.replace(/\/$/, '') + '/' + item.name);
-            else if (item.kind === '-') setSelection(old => ({ ...old, [side]: item.name }));
+            else if (item.kind === '-' || (side === 'remote' && item.kind === 'l')) setSelection(old => ({ ...old, [side]: item.name }));
           }}>{item.kind === 'd' && <Folder size={15}/>} {item.name}</button></td>
           <td>{item.kind === '-' ? item.size : '—'}</td><td>{item.modified?.slice(0,16)}</td>
         </tr>)}

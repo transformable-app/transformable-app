@@ -1,5 +1,5 @@
 const { spawn } = require('node:child_process');
-const { mkdtemp, readFile, writeFile, rm, copyFile, rename, lstat } = require('node:fs/promises');
+const { mkdtemp, open, readFile, writeFile, rm, copyFile, rename, lstat } = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
@@ -26,7 +26,7 @@ function profileArgs(profile) {
   return args;
 }
 
-function run(binary, args, { input, output, signal, env, limit = 4 * 1024 * 1024 } = {}) {
+function run(binary, args, { input, output, signal, env, keepStdinOpen = false, limit = 4 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'], signal, env });
     let stdout = '', stderr = '';
@@ -41,7 +41,7 @@ function run(binary, args, { input, output, signal, env, limit = 4 * 1024 * 1024
     child.on('error', reject);
     child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
     child.stdin.on('error', () => {});
-    child.stdin.end(input);
+    if (!keepStdinOpen) child.stdin.end(input);
   });
 }
 
@@ -54,12 +54,36 @@ function sftpQuote(value) {
   return '"' + value.replace(/[\\"]/g, '\\$&') + '"';
 }
 
-async function sftp(profile, command, options) {
-  const result = await run('/usr/bin/sftp', [...profileArgs(profile), '-b', '-', profile.host], {
-    ...options, input: command + '\n'
+const elevatedSftp = `/bin/sh -c '
+for server in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do
+  if [ -x "$server" ]; then exec sudo -n -- "$server" -R; fi
+done
+echo "OpenSSH sftp-server was not found." >&2
+exit 1'`;
+
+async function sftp(profile, command, { elevated = false, ...options } = {}) {
+  const args = [...profileArgs(profile), '-b', '-'];
+  if (elevated) args.push('-s', elevatedSftp);
+  const result = await run('/usr/bin/sftp', [...args, profile.host], {
+    ...options, env: { ...process.env, LC_ALL: 'C' }, input: command + '\n'
   });
-  if (result.code !== 0) throw new Error(result.stderr.trim() || 'SFTP failed.');
-  return result.stdout.split('\n').filter(line => line && !line.startsWith('sftp> '));
+  const lines = result.stdout.split('\n').filter(line => line && !line.startsWith('sftp> '));
+  // OpenSSH can report a directory read failure on stderr with exit status 0.
+  const diagnostics = [result.stderr.trim(), ...(result.code !== 0 ? lines : [])].filter(Boolean).join('\n');
+  if (/^(?:remote\s|Couldn't (?:canonicalize|stat|read)|Can't ls:).*permission denied\s*$/im.test(diagnostics)) {
+    const error = new Error(diagnostics);
+    error.code = 'SFTP_REMOTE_PERMISSION_DENIED';
+    throw error;
+  }
+  if (result.code !== 0) {
+    if (elevated && /sudo:.*(?:password is required|no tty|not allowed|not in the sudoers|may not run)/i.test(diagnostics)) {
+      const error = new Error('Elevated SFTP requires passwordless sudo access to the server’s read-only sftp-server command.');
+      error.code = 'SFTP_SUDO_AUTH_REQUIRED';
+      throw error;
+    }
+    throw new Error(diagnostics || 'SFTP failed.');
+  }
+  return lines;
 }
 
 async function sftpCopy(profile, command, { signal, onProgress }) {
@@ -105,14 +129,14 @@ function remotePath(value) {
   return path.posix.normalize(value);
 }
 
-async function remoteList(profile, directory) {
+async function remoteList(profile, directory, signal) {
   if (directory === '.') {
-    const result = await sftp(profile, 'pwd');
+    const result = await sftp(profile, 'pwd', { signal });
     directory = result.find(line => line.startsWith('Remote working directory: '))?.slice(26);
     if (!directory) throw new Error('Could not determine the remote home directory.');
   }
   directory = remotePath(directory);
-  const lines = await sftp(profile, 'cd ' + sftpQuote(directory) + '\nls -lan');
+  const lines = await sftp(profile, 'cd ' + sftpQuote(directory) + '\nls -lan', { signal });
   const entries = lines.flatMap(line => {
     const match = /^([dl-])\S*\s+[\d?]+\s+\S+\s+\S+\s+(\d+)\s+(\S+\s+\S+\s+\S+)\s+(.*)$/.exec(line);
     if (!match) return [];
@@ -135,6 +159,41 @@ async function readRemote(profile, source, signal) {
     await sftp(profile, 'get ' + sftpQuote(remotePath(source)) + ' ' + sftpQuote(temporary), { signal });
     if ((await lstat(temporary)).size > 8 * 1024 * 1024) throw new Error('Use Download for files larger than 8 MiB.');
     return readFile(temporary);
+  });
+}
+
+async function readRemoteTail(profile, source, maxBytes, options) {
+  const remote = remotePath(source);
+  const quoted = sftpQuote(remote);
+  const lines = await sftp(profile, 'ls -ln ' + quoted, options);
+  const match = lines[0]?.match(/^-\S*\s+[\d?]+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.*)$/);
+  const size = Number(match?.[1]);
+  if (lines.length !== 1 || match?.[2] !== remote || !Number.isSafeInteger(size)) {
+    throw new Error('The path must point to a regular file.');
+  }
+
+  return withTemp(async temporary => {
+    const offset = Math.max(0, size - maxBytes);
+    const file = await open(temporary, 'wx+', 0o600);
+    try {
+      // OpenSSH resumes at the local file size. Reserve the skipped prefix
+      // sparsely and read only the bytes SFTP writes after it.
+      if (offset) await file.truncate(offset);
+      await sftp(profile, (offset ? 'get -a ' : 'get ') + quoted + ' ' + sftpQuote(temporary), options);
+      const end = (await file.stat()).size;
+      if (offset && end <= offset) throw new Error('The log changed during the read. Refresh to try again.');
+      const start = Math.max(offset, end - maxBytes);
+      const buffer = Buffer.alloc(end - start);
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await file.read(buffer, length, buffer.length - length, start + length);
+        if (!bytesRead) break;
+        length += bytesRead;
+      }
+      return { buffer: buffer.subarray(0, length), truncated: start > 0 };
+    } finally {
+      await file.close();
+    }
   });
 }
 
@@ -185,4 +244,4 @@ async function transferFile(profile, direction, local, remote, { signal, exclusi
   }
 }
 
-module.exports = { profileArgs, run, ssh, remotePath, remoteList, withTemp, readRemote, remoteMetadata, transferFile };
+module.exports = { profileArgs, run, ssh, remotePath, remoteList, withTemp, readRemote, readRemoteTail, remoteMetadata, transferFile };

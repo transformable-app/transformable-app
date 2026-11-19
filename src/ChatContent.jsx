@@ -43,7 +43,7 @@ function highlight(source, grammar) {
   return renderSyntax(highlighter.highlight(grammar, source).children);
 }
 
-export function CodeBlock({ source, language, label }) {
+export function CodeBlock({ source, language, label, className, outputRef }) {
   const clean = source.replace(/\r\n/g, '\n')
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[(?![\d;]*m)[0-?]*[ -/]*[@-~]|\x1b\[[\d;]*$/g, '');
   const guess = language === '' || language === 'terminal';
@@ -63,7 +63,8 @@ export function CodeBlock({ source, language, label }) {
       return <span key={index} className={className} style={style}>{text}</span>;
     })
     : highlight(clean, grammar);
-  return <pre className="terminal-output" tabIndex={label ? 0 : undefined} aria-label={label}
+  return <pre ref={outputRef} className={className ? 'terminal-output ' + className : 'terminal-output'}
+    tabIndex={label ? 0 : undefined} aria-label={label}
     style={{ backgroundColor: terminalTheme.background, color: terminalTheme.foreground }}><code>{body}</code></pre>;
 }
 

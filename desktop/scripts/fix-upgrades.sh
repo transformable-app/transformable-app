@@ -64,5 +64,8 @@ if [ -n "$audit" ]; then
   printf '%s\n' "$audit" >&2
   exit 21
 fi
+echo 'Cleaning downloaded APT package archives...'
+apt_command /usr/bin/apt-get clean
+
 check_reboot
 echo 'Package repair and upgrades completed.'

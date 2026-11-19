@@ -17,10 +17,10 @@ const updateScriptNames = new Set(Object.values(updateScripts).map(script => scr
 
 const bundledScripts = [
   'update-node.sh', 'upgrade-node-22.sh', 'upgrade-node-24.sh',
-  'system-update-check.sh', 'fix-upgrades.sh', 'runtime-security-check.sh',
+  'system-update-check.sh', 'fix-upgrades.sh', 'apt-cache-cleanup.sh', 'runtime-security-check.sh',
   'docker-health-update-check.sh', 'disk-pressure.sh', 'tls-expiry.sh', 'service-triage.sh',
   'scheduled-job-health.sh', 'laravel-worker-health.sh', 'oom-report.sh',
-  'nginx-validate-reload.sh', 'laravel-worker-restart.sh', 'reboot-with-post-checks.sh'
+  'upgrage-nginx.sh', 'nginx-validate-reload.sh', 'laravel-worker-restart.sh', 'reboot-with-post-checks.sh'
 ].map(name => entry(name, readFileSync(path.join(__dirname, 'scripts', name), 'utf8'), 'saved'));
 const rebootScript = bundledScripts.find(script => script.name === 'reboot-with-post-checks.sh');
 const bundledSource = name => bundledScripts.find(script => script.name === name).source;
