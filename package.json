@@ -9,7 +9,8 @@
     "dev": "vite",
     "start": "vite build && electron .",
     "build": "vite build",
-    "build:mac": "pnpm build && node desktop/prepare-pty.cjs && electron-builder --mac dir --arm64 --publish never"
+    "build:mac": "pnpm build && node desktop/prepare-pty.cjs && electron-builder --mac dir --arm64 --publish never",
+    "build:mac:release": "pnpm build && node desktop/prepare-pty.cjs && electron-builder --mac dmg zip --arm64 --publish never"
   },
   "dependencies": {
     "@fontsource/lato": "^5.2.0",
