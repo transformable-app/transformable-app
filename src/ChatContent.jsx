@@ -1,12 +1,12 @@
-import React, { memo } from 'react';
+import React, { memo, useContext } from 'react';
 import Anser from 'anser';
-import { terminalTheme } from './terminalTheme.js';
+import { TerminalThemeContext } from './TerminalThemeContext.js';
 import { highlighter, shellPrompt, explicitPrompt, syntaxColor } from './terminalSyntax.js';
 
 const ansiColors = Object.fromEntries(
   ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'].flatMap(color => [
-    ['ansi-' + color, terminalTheme[color]],
-    ['ansi-bright-' + color, terminalTheme['bright' + color[0].toUpperCase() + color.slice(1)]],
+    ['ansi-' + color, color],
+    ['ansi-bright-' + color, 'bright' + color[0].toUpperCase() + color.slice(1)],
   ])
 );
 const ansiDecorations = {
@@ -17,9 +17,9 @@ const ansiDecorations = {
   strikethrough: 'chat-ansi-strikethrough',
 };
 
-function ansiColor(name, rgb) {
+function ansiColor(name, rgb, theme) {
   if (name === 'ansi-truecolor' && rgb) return 'rgb(' + rgb + ')';
-  if (!name?.startsWith('ansi-palette-')) return ansiColors[name];
+  if (!name?.startsWith('ansi-palette-')) return theme[ansiColors[name]];
   const index = Number(name.slice('ansi-palette-'.length));
   if (index >= 232) {
     const gray = 8 + (index - 232) * 10;
@@ -30,20 +30,21 @@ function ansiColor(name, rgb) {
   return 'rgb(' + [levels[Math.floor(value / 36)], levels[Math.floor(value / 6) % 6], levels[value % 6]].join(', ') + ')';
 }
 
-function renderSyntax(nodes) {
+function renderSyntax(nodes, theme) {
   return nodes.map((node, index) => node.type === 'text' ? node.value
-    : <span key={index} className={node.properties.className?.join(' ')} style={{ color: syntaxColor(node) }}>
-      {renderSyntax(node.children)}
+    : <span key={index} className={node.properties.className?.join(' ')} style={{ color: syntaxColor(node, theme) }}>
+      {renderSyntax(node.children, theme)}
     </span>);
 }
 
-function highlight(source, grammar) {
+function highlight(source, grammar, theme) {
   const limit = grammar === 'output' || grammar === 'shell' ? 262144 : 65536;
   if (source.length > limit || !highlighter.registered(grammar)) return source;
-  return renderSyntax(highlighter.highlight(grammar, source).children);
+  return renderSyntax(highlighter.highlight(grammar, source).children, theme);
 }
 
 export function CodeBlock({ source, language, label, className, outputRef }) {
+  const terminalTheme = useContext(TerminalThemeContext);
   const clean = source.replace(/\r\n/g, '\n')
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[(?![\d;]*m)[0-?]*[ -/]*[@-~]|\x1b\[[\d;]*$/g, '');
   const guess = language === '' || language === 'terminal';
@@ -52,17 +53,17 @@ export function CodeBlock({ source, language, label, className, outputRef }) {
   const grammar = transcript ? 'shell' : guess ? 'output' : language;
   const body = /\x1b\[[\d;]*m/.test(clean)
     ? Anser.ansiToJson(clean, { use_classes: true }).filter(part => part.content).map((part, index) => {
-      const foreground = ansiColor(part.fg, part.fg_truecolor);
-      const background = ansiColor(part.bg, part.bg_truecolor);
+      const foreground = ansiColor(part.fg, part.fg_truecolor, terminalTheme);
+      const background = ansiColor(part.bg, part.bg_truecolor, terminalTheme);
       const reverse = part.decorations.includes('reverse');
       const style = reverse
         ? { color: background || terminalTheme.background, backgroundColor: foreground || terminalTheme.foreground }
         : { color: foreground, backgroundColor: background };
       const className = part.decorations.map(name => ansiDecorations[name]).filter(Boolean).join(' ');
-      const text = reverse || foreground ? part.content : highlight(part.content, grammar);
+      const text = reverse || foreground ? part.content : highlight(part.content, grammar, terminalTheme);
       return <span key={index} className={className} style={style}>{text}</span>;
     })
-    : highlight(clean, grammar);
+    : highlight(clean, grammar, terminalTheme);
   return <pre ref={outputRef} className={className ? 'terminal-output ' + className : 'terminal-output'}
     tabIndex={label ? 0 : undefined} aria-label={label}
     style={{ backgroundColor: terminalTheme.background, color: terminalTheme.foreground }}><code>{body}</code></pre>;

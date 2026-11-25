@@ -1,0 +1,28 @@
+- generic [ref=e3]:
+  - complementary [ref=e4]:
+    - generic [ref=e9]:
+      - strong [ref=e10]: transformable.app
+      - generic [ref=e11]: formable.app
+    - button "New chat" [ref=e12] [cursor=pointer]
+    - button "Fleet Scripts" [ref=e14] [cursor=pointer]
+    - generic [ref=e19]: SERVERS
+    - generic [ref=e20]:
+      - generic [ref=e21]: LOCAL
+      - button "Add local server" [disabled] [ref=e22]
+      - button "Connect transformable.app" [disabled] [ref=e24]
+      - region "SCRIPTS" [ref=e28]:
+        - heading "SCRIPTS" [level=2] [ref=e29]
+        - button "New script" [ref=e30] [cursor=pointer]
+    - button "Settings" [disabled] [ref=e32]
+  - main [ref=e36]:
+    - generic [ref=e37]: General chat
+    - generic [ref=e42]:
+      - generic [ref=e44]:
+        - heading "What can I help with?" [level=1] [ref=e49]
+        - paragraph [ref=e50]: Start a conversation or open a server from the sidebar.
+        - generic [ref=e51]:
+          - button "Plan a server update" [ref=e52] [cursor=pointer]
+          - button "Explain an SSH error" [ref=e55] [cursor=pointer]
+      - generic [ref=e58]:
+        - textbox "Ask anything…" [ref=e59]
+        - button "Send message" [disabled] [ref=e61]

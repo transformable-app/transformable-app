@@ -1,17 +1,12 @@
 .process-monitor {
-  --monitor-live: #77bd8b;
-  --monitor-error: #f3a480;
+  --monitor-live: var(--success);
+  --monitor-error: var(--error);
   --monitor-mono: ui-monospace, "SF Mono", Menlo, monospace;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: auto;
-}
-
-[data-theme=light] .process-monitor {
-  --monitor-live: #237447;
-  --monitor-error: #9c3a17;
 }
 
 .process-monitor-empty {

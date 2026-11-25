@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpFromLine, Box, Check, ChevronDown, Copy, FileCode2, FileText, Flame, Folder, HardDrive, KeyRound, LayoutDashboard, Layers3, ListX, MessageSquare, Plus, RotateCw, Search, Server, Settings, Square, Terminal as TerminalIcon, Trash2, TriangleAlert, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
@@ -6,14 +6,18 @@ import { FitAddon } from '@xterm/addon-fit';
 import { ChatContent, CodeBlock, TerminalOutput } from './ChatContent.jsx';
 import { ProcessMonitor } from './ProcessMonitor.jsx';
 import { CredentialTransfer } from './CredentialTransfer.jsx';
+import { RemoteControlDialog } from './RemoteControl.jsx';
 import { ServerLogs } from './ServerLogs.jsx';
 import { TerminalAction } from './TerminalAction.jsx';
 import { commandReplay } from './chatRetry.js';
+import { formatFileModified } from './fileDates.js';
 import { highlightTerminal } from './highlightTerminal.js';
-import { terminalTheme } from './terminalTheme.js';
+import { appThemes, getAppTheme } from './appThemes.js';
+import { TerminalThemeContext } from './TerminalThemeContext.js';
 import '@xterm/xterm/css/xterm.css';
 import '@fontsource/lato/400.css';
 import '@fontsource/lato/700.css';
+import './terminal-font.css';
 import './style.css';
 
 const bridge = window.desktop;
@@ -35,8 +39,12 @@ const serverTabKey = (owner, id) => `serverTab:${JSON.stringify([isLocalId(id) ?
 
 function App() {
   const [accountServers, setAccountServers] = useState([]);
+  const [backups, setBackups] = useState([]);
+  const [backupPending, setBackupPending] = useState(false);
   const [local, setLocal] = useState({ servers: [], profiles: {} });
   const [owner, setOwner] = useState('');
+  const [connectedAccount, setConnectedAccount] = useState(null);
+  const [fleetInventory, setFleetInventory] = useState({ servers: [], profiles: {} });
   const [signedIn, setSignedIn] = useState(false);
   const [companyName, setCompanyName] = useState('');
   const [apiOrigin, setApiOrigin] = useState('');
@@ -61,7 +69,9 @@ function App() {
   const [settingsServerId, setSettingsServerId] = useState('');
   const [error, setError] = useState('');
   const [home, setHome] = useState('/');
-  const [busy, setBusy] = useState({});
+  const [desktopBusy, setBusy] = useState({});
+  const busy = { ...desktopBusy, ...Object.fromEntries(chats.filter(chat => chat.remote &&
+    ['queued', 'streaming', 'awaiting_approval'].includes(chat.generation?.status)).map(chat => [chat.id, true])) };
   const [deltas, setDeltas] = useState({});
   const [sessions, setSessions] = useState([]);
   const [openingTerminals, setOpeningTerminals] = useState({});
@@ -69,10 +79,14 @@ function App() {
   const activeTerminalServer = useRef('');
   const [selectedServerTerminals, setSelectedServerTerminals] = useState({});
   const [selectedFleetTerminal, setSelectedFleetTerminal] = useState(null);
+  const [terminalReboots, setTerminalReboots] = useState({});
   const [fleetRunId, setFleetRunId] = useState(null);
   const openedFleetRuns = useRef(new Set());
   const fleetReturnView = useRef('fleet');
   const [light, setLight] = useState(localStorage.theme === 'light');
+  const [appThemeId, setAppThemeId] = useState(() => getAppTheme(localStorage.getItem('appTheme') || localStorage.getItem('terminalTheme')).id);
+  const appTheme = getAppTheme(appThemeId).modes[light ? 'light' : 'dark'];
+  const terminalColors = appTheme.colors;
   const [ready, setReady] = useState(false);
   const [dashboard, setDashboard] = useState(null);
   const [dashboardOpened, setDashboardOpened] = useState(false);
@@ -81,6 +95,9 @@ function App() {
   const brandSubtitle = brandName.toLowerCase() === appName ? 'formable.app' : appName;
   const servers = [...local.servers, ...accountServers];
   const profiles = { ...local.profiles, ...accountProfiles };
+  const fleetServers = [...local.servers, ...fleetInventory.servers.filter(item => !isLocalId(item.id))];
+  const fleetProfiles = { ...fleetInventory.profiles, ...local.profiles,
+    ...Object.fromEntries(Object.entries(accountProfiles).map(([id, profile]) => [JSON.stringify([owner, id]), profile])) };
   const server = servers.find(item => item.id === project);
   const configured = Boolean(profiles[project] && profiles[project].inventoryAddress === server?.ip_address);
   const logSelectionKey = server ? JSON.stringify([server.local ? '' : owner, project, server.ip_address]) : null;
@@ -95,7 +112,7 @@ function App() {
   const fleetScript = scripts.find(item => item.id === fleetScriptId)
     || scripts.find(item => item.name === 'system-update-check.sh' && item.kind === 'saved')
     || scripts.find(item => item.kind === 'saved');
-  const serverTerminals = sessions.filter(item => item.serverId === project);
+  const serverTerminals = sessions.filter(item => item.serverId === project && (isLocalId(project) || (item.owner ?? owner) === owner));
   const selectedServerTerminal = serverTerminals.find(item => item.terminalId === selectedServerTerminals[project])
     || serverTerminals.at(-1);
   const fleetTerminals = fleetRunId ? sessions.filter(run => run.runId === fleetRunId) : [];
@@ -106,6 +123,23 @@ function App() {
   const selectedTerminal = inFleetTerminal ? selectedFleetTerminal : selectedServerTerminal?.terminalId;
   const displayedTerminals = inFleetTerminal ? fleetTerminals : inServerTerminal ? serverTerminals : [];
   const terminalGroup = groupTerminals(displayedTerminals, selectedTerminal);
+  const terminalStatusTargets = JSON.stringify(terminalGroup.panes.map(item => [item.terminalId, item.serverId]));
+  useEffect(() => {
+    const targets = JSON.parse(terminalStatusTargets);
+    let cancelled = false, timer;
+    setTerminalReboots({});
+    async function refresh() {
+      const statuses = await Promise.all(targets.map(async ([terminalId, id]) => {
+        try { return [terminalId, await request('terminalRebootStatus', { id, terminalId })]; }
+        catch { return [terminalId, null]; }
+      }));
+      if (cancelled) return;
+      setTerminalReboots(Object.fromEntries(statuses));
+      timer = setTimeout(refresh, 30000);
+    }
+    if (targets.length) refresh();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [terminalStatusTargets]);
   function selectServerTerminal(serverId, terminalId) {
     setSelectedServerTerminals(old => ({ ...old, [serverId]: terminalId }));
   }
@@ -125,8 +159,9 @@ function App() {
     setProject(serverId);
     setView('terminal');
   }
-  function renderRunTerminal(runId, serverId) {
-    const session = sessions.find(run => run.runId === runId && run.serverId === serverId);
+  function renderRunTerminal(runId, serverId, scopeOwner = owner) {
+    const session = sessions.find(run => run.runId === runId && run.serverId === serverId
+      && (isLocalId(serverId) || (run.owner ?? owner) === scopeOwner));
     return session && <button type="button" className="nav run-terminal-link" onClick={() => openRunTerminal(session)}>
       <TerminalIcon size={15}/> Open terminal for {session.title}
     </button>;
@@ -134,7 +169,7 @@ function App() {
   const inScripts = view === 'scripts' || view === 'new-script';
   const inDashboard = view === 'dashboard';
   const inServer = server && view !== 'fleet' && !inFleetTerminal && !inScripts && !inDashboard;
-  const visibleChats = chats.filter(chat => !chat.project || chat.owner === (isLocalId(chat.project) ? '' : owner));
+  const visibleChats = chats.filter(chat => !chat.desktopHidden && (!chat.project || chat.owner === (isLocalId(chat.project) ? '' : owner)));
   const generalChats = visibleChats.filter(chat => !chat.project
     || (isLocalId(chat.project) && !local.profiles[chat.project]));
   const showError = error => setError(error.message || String(error));
@@ -165,7 +200,7 @@ function App() {
       if (event.type === 'scriptReviewClosed') setScriptReviews(old => old.filter(review => review.id !== event.id));
       if (event.type === 'scriptTerminal') {
         setSessions(old => [...old, event]);
-        if (!event.runId || !openedFleetRuns.current.has(event.runId)) {
+        if (!event.remote && (!event.runId || !openedFleetRuns.current.has(event.runId))) {
           if (event.runId) openedFleetRuns.current.add(event.runId);
           openRunTerminal(event);
         }
@@ -174,9 +209,16 @@ function App() {
         const run = old[event.runId];
         if (!run) return old;
         return { ...old, [event.runId]: { ...run, rows: run.rows.map(row =>
-          row.id === event.serverId ? { ...row, status: event.status, output: event.output } : row) } };
+          row.id === (event.targetKey ?? event.serverId) ? { ...row, status: event.status, output: event.output } : row) } };
       });
       if (event.type === 'chatDelta') setDeltas(old => ({...old, [event.id]: event.text}));
+      if (event.type === 'remoteChatChanged') {
+        setChats(old => {
+          const current = old.find(item => item.id === event.chat.id);
+          if (current && current.revision > event.chat.revision) return old;
+          return current ? old.map(item => item.id === event.chat.id ? event.chat : item) : [event.chat, ...old];
+        });
+      }
       if (event.type === 'chatProposal') setChats(old => old.map(chat => {
         if (chat.id !== event.id) return chat;
         const index = chat.messages.findLastIndex(message => message.role === 'user');
@@ -185,13 +227,17 @@ function App() {
       }));
     });
   }, []);
+  const desktopChatSignature = JSON.stringify(chats.filter(chat => !chat.remote));
   useEffect(() => {
-    if (ready) request('chats', { chats }).catch(showError);
-  }, [chats, ready]);
-  useEffect(() => {
+    if (ready) request('chats', { chats: JSON.parse(desktopChatSignature) }).catch(showError);
+  }, [desktopChatSignature, ready]);
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = light ? 'light' : 'dark';
+    document.documentElement.dataset.appTheme = appThemeId;
+    for (const [token, color] of Object.entries(appTheme.ui)) document.documentElement.style.setProperty('--' + token, color);
     localStorage.theme = light ? 'light' : 'dark';
-  }, [light]);
+    localStorage.setItem('appTheme', appThemeId);
+  }, [light, appThemeId, appTheme]);
   useEffect(() => {
     if (!inFleetTerminal) fleetReturnView.current = view;
   }, [inFleetTerminal, view]);
@@ -208,37 +254,39 @@ function App() {
     if (autoConnectServer && !hasServerTerminals) startServerTerminal(autoConnectServer);
   }, [autoConnectServer, hasServerTerminals]);
 
-  function select(id, nextChat = '') {
+  function select(id, nextChat = '', scopeOwner = owner) {
     setProject(id);
     if (nextChat || !id) {
-      openTab('chat', id);
+      openTab('chat', id, scopeOwner);
     } else {
-      const savedTab = localStorage.getItem(serverTabKey(owner, id));
+      const savedTab = localStorage.getItem(serverTabKey(scopeOwner, id));
       setView(serverTabs.some(([value]) => value === savedTab) ? savedTab : 'chat');
     }
-    setChatId(nextChat || (id ? visibleChats.find(chat => chat.project === id) : generalChats[0])?.id || '');
+    setChatId(nextChat || (id ? visibleChats.find(chat => chat.project === id && chat.owner === (isLocalId(id) ? '' : scopeOwner)) : generalChats[0])?.id || '');
   }
-  function openTab(tab, id = project) {
+  function openTab(tab, id = project, scopeOwner = owner) {
     setView(tab);
-    if (id) localStorage.setItem(serverTabKey(owner, id), tab);
+    if (id) localStorage.setItem(serverTabKey(scopeOwner, id), tab);
   }
-  function newChat(id = '', model = '') {
-    const chat = { id: makeId(), project: id, owner: isLocalId(id) ? '' : owner, title: 'New chat', messages: [], model };
+  function newChat(id = '', model = '', scopeOwner = owner) {
+    const chat = { id: makeId(), project: id, owner: isLocalId(id) ? '' : scopeOwner, title: 'New chat', messages: [], model };
     setChats(old => [chat, ...old]);
-    setProject(id); setChatId(chat.id); openTab('chat', id);
+    setProject(id); setChatId(chat.id); openTab('chat', id, scopeOwner);
     return chat;
   }
   function chooseModel(model, id = thread?.id) {
     setChats(old => old.map(item => item.id === id ? { ...item, model } : item));
   }
   function newTerminalChat(session) {
-    const chat = { id: makeId(), project: session.serverId, owner: isLocalId(session.serverId) ? '' : owner,
-      title: 'New chat', messages: [], model: '' };
+    const chat = { id: makeId(), project: session.serverId, owner: isLocalId(session.serverId) ? '' : (session.owner ?? owner),
+      title: 'New chat', messages: [], model: '', runId: session.runId };
     setChats(old => [chat, ...old]);
     setSessions(old => old.map(item => item.terminalId === session.terminalId ? { ...item, terminalChatId: chat.id } : item));
   }
   function removeChat(chat, siblings) {
-    if (busy[chat.id] || !window.confirm(`Delete “${chat.title}” and its messages?`)) return;
+    if (busy[chat.id] || ['queued', 'streaming', 'awaiting_approval'].includes(chat.generation?.status) ||
+        !window.confirm(chat.remote ? `Hide “${chat.title}” on desktop? Mobile history remains available.` : `Delete “${chat.title}” and its messages?`)) return;
+    if (chat.remote) request('deleteRemoteConversation', { id: chat.id }).catch(showError);
     setChats(old => old.filter(item => item.id !== chat.id));
     setChatId(current => current === chat.id ? siblings.find(item => item.id !== chat.id)?.id || '' : current);
     setSessions(old => old.map(session => ({ ...session,
@@ -248,12 +296,17 @@ function App() {
   async function send(message, model, targetChat = thread, replay) {
     const chat = targetChat || newChat(project, model);
     if (busy[chat.id]) return;
+    if (chat.remote) {
+      try { await request('remoteDesktopMessage', { id: chat.id, content: message, model, idempotencyKey: makeId() }); }
+      catch (error) { showError(error); }
+      return;
+    }
     const messages = [...chat.messages, { role: 'user', content: message }];
     setChats(old => old.map(item => item.id === chat.id
       ? { ...item, messages, title: chat.messages.length ? chat.title : message.slice(0, 42) } : item));
     setBusy(old => ({ ...old, [chat.id]: true }));
     try {
-      const reply = await request('chat', { id: chat.id, serverId: chat.project, messages, model: chat.model, replay });
+      const reply = await request('chat', { id: chat.id, serverId: chat.project, owner: chat.owner, runId: chat.runId, messages, model: chat.model, replay });
       setChats(old => old.map(item => item.id === chat.id
         ? { ...item, messages: [...item.messages, { ...reply, role: 'assistant' }] } : item));
     } catch (error) { showError(error); }
@@ -285,21 +338,68 @@ function App() {
     if (!result.account.backupSaved) notices.push('Could not save the Transformable server list on this device.');
     setError(notices.filter(Boolean).join(' '));
   }
-  function applyAccountInventory({ owner, servers, profiles, invalidated = [], backupSaved = true }) {
+  function applyAccountInventory({ owner, servers, profiles, backups = [], connectedAccount = null, fleet = { servers: [], profiles: {} }, invalidated = [], backupSaved = true }) {
     setOwner(owner || '');
     setAccountServers(servers);
     setAccountProfiles(profiles);
+    setBackups(backups);
+    setConnectedAccount(connectedAccount);
+    setFleetInventory(fleet);
     if (invalidated.length) forgetSessions(id => invalidated.includes(id));
     if (!backupSaved) setError('Could not save the Transformable server list on this device.');
   }
-  function forgetSessions(matches) {
+  function applyBackupResult(result) {
+    if (owner !== (result.account.owner || '')) {
+      if (project && !isLocalId(project)) select('');
+      setScriptRuns(old => Object.fromEntries(Object.entries(old).flatMap(([id, run]) => {
+        const rows = run.rows.filter(row => isLocalId(row.id));
+        return rows.length ? [[id, { ...run, rows }]] : [];
+      })));
+      setScriptId('');
+      setFleetScriptId('');
+    }
+    applyAccountInventory(result.account);
+    setSignedIn(result.signedIn);
+    setCompanyName(result.companyName);
+    setScripts(result.scripts);
+    setRuns(result.runs);
+    if (!result.signedIn) {
+      setDashboardOpened(false);
+      if (inDashboard) select('');
+    }
+  }
+  async function openBackup(backupOwner, id, createChat = false) {
+    if (backupPending) return;
+    setBackupPending(true);
+    try {
+      if (backupOwner !== owner) {
+        const result = await request('selectBackup', { owner: backupOwner });
+        if (result.canceled) return;
+        applyBackupResult(result);
+      }
+      if (createChat) newChat(id, '', backupOwner);
+      else select(id, '', backupOwner);
+    } catch (error) { showError(error); }
+    finally { setBackupPending(false); }
+  }
+  async function deleteBackup(backupOwner) {
+    if (backupPending) return;
+    setBackupPending(true);
+    try {
+      const result = await request('deleteBackup', { owner: backupOwner });
+      if (!result.canceled) applyBackupResult(result);
+    } catch (error) { showError(error); }
+    finally { setBackupPending(false); }
+  }
+  function forgetSessions(matches, scopeOwner) {
     for (const id of terminalRequests.current.keys()) {
       if (matches(id)) terminalRequests.current.delete(id);
     }
     const keep = items => Object.fromEntries(Object.entries(items).filter(([id]) => !matches(id)));
     setOpeningTerminals(keep);
     setSelectedServerTerminals(keep);
-    setSessions(old => old.filter(item => !matches(item.serverId)));
+    setSessions(old => old.filter(item => !matches(item.serverId)
+      || (scopeOwner !== undefined && (item.owner ?? owner) !== scopeOwner)));
   }
   async function startServerTerminal(serverId) {
     if (terminalRequests.current.has(serverId)) return;
@@ -314,7 +414,7 @@ function App() {
       }
       setSessions(old => {
         const number = old.reduce((max, item) => item.serverId === serverId ? Math.max(max, item.number || 0) : max, 0) + 1;
-        return [...old, { terminalId, serverId, number }];
+        return [...old, { terminalId, serverId, owner: isLocalId(serverId) ? '' : owner, number }];
       });
       selectServerTerminal(serverId, terminalId);
     } catch (error) {
@@ -336,11 +436,7 @@ function App() {
     setSessions(old => old.filter(item => item.terminalId !== terminalId));
   }
   async function disconnect(reconnect) {
-    await request('disconnect');
-    setSignedIn(false);
-    setCompanyName('');
-    setDashboardOpened(false);
-    if (inDashboard) select('');
+    applyBackupResult(await request('disconnect'));
     setModal(reconnect ? 'login' : '');
   }
   async function saveLocal(values) {
@@ -363,13 +459,23 @@ function App() {
     setModal('');
     setLocal(inventory);
   }
+  async function removeBackupServer() {
+    const result = await request('removeBackupServer', { id: settingsServerId, owner });
+    localStorage.removeItem(serverTabKey(owner, settingsServerId));
+    forgetSessions(id => id === settingsServerId, owner);
+    applyBackupResult(result);
+    setChats(result.chats);
+    if (project === settingsServerId) select('', chatId);
+    setModal('');
+  }
   function openConnectionSettings() {
     setSettingsServerId(server.id);
     setModal(server.local ? 'edit-local' : 'ssh');
   }
   const loginAction = () => setModal('login');
   const addLocal = () => setModal('add-local');
-  const scriptRunner = (item, fleet = false) => <ScriptRunner key={owner} script={item} servers={servers} profiles={profiles} fleet={fleet}
+  const scriptRunner = (item, fleet = false) => <ScriptRunner key={owner} script={item}
+    servers={fleet ? fleetServers : servers} profiles={fleet ? fleetProfiles : profiles} fleet={fleet}
     addLocal={addLocal} runs={scriptRuns} setRuns={setScriptRuns}
     updateRuns={runs} renderRunTerminal={renderRunTerminal}/>;
   function renderChats(items, serverId = '') {
@@ -383,21 +489,22 @@ function App() {
         onClick={() => removeChat(chat, items)}><Trash2 size={14}/></button>
     </div>);
   }
-  function renderServers(items) {
+  function renderServers(items, backupOwner = '') {
+    const active = !backupOwner || backupOwner === owner;
     return items.filter(item => item.title?.toLowerCase().includes(filter.toLowerCase())).map(item => <div key={item.id}>
-      <div className={'project ' + (inServer && project === item.id ? 'selected' : '')}>
-        <button onClick={() => select(item.id)}><Server size={15}/>{item.title}</button>
-        <button title="New server chat" onClick={() => newChat(item.id)}><Plus size={14}/></button>
+      <div className={'project ' + (active && inServer && project === item.id ? 'selected' : '')}>
+        <button title={item.title} disabled={backupPending} onClick={() => backupOwner ? openBackup(backupOwner, item.id) : select(item.id)}><Server size={15}/><span className="server-name">{item.title}</span></button>
+        <button title="New server chat" disabled={backupPending} onClick={() => backupOwner ? openBackup(backupOwner, item.id, true) : newChat(item.id)}><Plus size={14}/></button>
         {item.local && <button type="button" className="icon sidebar-action" title="Remove local server"
           aria-label={`Remove local server ${item.title}`} onClick={() => {
             setSettingsServerId(item.id);
             setModal('remove-local');
           }}><Trash2 size={14}/></button>}
       </div>
-      {project === item.id && renderChats(visibleChats.filter(chat => chat.project === item.id), item.id)}
+      {active && project === item.id && renderChats(visibleChats.filter(chat => chat.project === item.id), item.id)}
     </div>);
   }
-  return <div className="shell">
+  return <TerminalThemeContext.Provider value={terminalColors}><div className="shell">
     <aside className="sidebar">
       <div className="brand">
         <span className="brand-icon"><Flame size={16} aria-hidden="true"/></span>
@@ -411,17 +518,27 @@ function App() {
         disabled={!dashboard} onClick={() => { setDashboardOpened(true); setView('dashboard'); }}><LayoutDashboard size={17}/> Dashboard</button>}
       <button className={'nav ' + (view === 'fleet' ? 'selected' : '')} onClick={() => setView('fleet')}><Layers3 size={17}/> Fleet Scripts</button>
       <div className="side-label">SERVERS</div>
-      {!!servers.length && <label className="search"><Search size={14}/><input aria-label="Find a server" placeholder="Find a server" value={filter} onChange={event => setFilter(event.target.value)}/></label>}
+      {(!!servers.length || backups.some(backup => backup.servers.length)) && <label className="search"><Search size={14}/><input aria-label="Find a server" placeholder="Find a server" value={filter} onChange={event => setFilter(event.target.value)}/></label>}
       <div className="projects">
         <div className="side-label server-group">LOCAL</div>
         {renderServers(local.servers)}
         <button type="button" className="connect" disabled={!ready} onClick={addLocal}><Plus size={16}/> Add local server</button>
-        {owner && <>
-          <div className="side-label server-group">{signedIn ? 'TRANSFORMABLE' : 'TRANSFORMABLE BACKUP'}
-            {signedIn && <button className="icon" aria-label="Refresh servers"
-              onClick={() => request('refresh').catch(showError)}>↻</button>}</div>
-          {renderServers(accountServers)}
-        </>}
+        {[...(connectedAccount && !backups.some(backup => backup.owner === connectedAccount.owner)
+          ? [{ ...connectedAccount, companyName: connectedAccount.companyName || 'Transformable', liveOnly: true }] : []), ...backups].map(backup =>
+          <section key={backup.owner} aria-label={backup.companyName}>
+            <div className="side-label server-group company-group">
+              <span className="company-title" title={backup.companyName}>{backup.companyName}</span>
+              <span className="company-actions">
+                {backup.owner === connectedAccount?.owner && signedIn && <button className="icon" aria-label="Refresh servers" title="Refresh servers" disabled={backupPending}
+                  onClick={() => request('refresh').catch(showError)}><RotateCw size={14}/></button>}
+                {!backup.liveOnly && <button type="button" className="icon" title={`Delete ${backup.companyName} backup`}
+                  aria-label={`Delete ${backup.companyName} backup`} disabled={!ready || backupPending}
+                  onClick={() => deleteBackup(backup.owner)}><Trash2 size={14}/></button>}
+              </span>
+            </div>
+            <div className="backup-status">{backup.owner === connectedAccount?.owner && signedIn ? 'Connected' : 'Local backup'}</div>
+            {renderServers(backup.owner === owner ? accountServers : backup.servers, backup.owner)}
+          </section>)}
         {!signedIn && <button className="connect" disabled={!ready} onClick={loginAction}><Server size={16}/> Connect {appName}</button>}
         {!!generalChats.length && <div className="side-label">GENERAL CHATS</div>}
         {renderChats(generalChats)}
@@ -444,7 +561,7 @@ function App() {
       <header className={inServer ? 'server-header' : undefined}>
         <div className="heading">{inDashboard ? <LayoutDashboard size={18}/> : inScripts ? <FileCode2 size={18}/> : view === 'fleet' || inFleetTerminal ? <Layers3 size={18}/> : server ? <Server size={18}/> : <MessageSquare size={18}/>}
           <span>{inDashboard ? 'Dashboard' : inScripts ? 'Scripts' : inFleetTerminal ? fleetTerminals[0]?.name || 'Fleet terminals' : view === 'fleet' ? 'Fleet Scripts' : server?.title || 'General chat'}</span>
-          {inServer && <small className={configured ? 'connected' : ''}>{configured ? 'SSH profile set' : 'SSH setup required'}</small>}
+          {inServer && <small className={configured ? 'connected' : ''}>{configured ? 'SSH connected' : 'SSH setup required'}</small>}
         </div>
         {inFleetTerminal && <nav><button className="tab" onClick={() => setView(fleetReturnView.current)}>Back</button></nav>}
         {inServer && <nav>{serverTabs.map(([value,label,Icon]) =>
@@ -458,7 +575,11 @@ function App() {
       {view === 'chat' && <Chat key={chatId || project || 'general'} thread={thread} server={server} busy={busy[chatId]}
         delta={deltas[chatId]} send={(message, model, replay) => send(message, model, thread, replay)} chooseModel={chooseModel} modelSettings={modelSettings}/>}
       {view === 'scripts' && script && <ScriptView key={script.id} script={script} sourceLimit={scriptSourceLimit}
-        onSave={setScriptId} runner={scriptRunner(script)}/>}
+        onSave={setScriptId} onDelete={remaining => {
+          setScripts(remaining);
+          setScriptId(remaining[0]?.id || '');
+          if (fleetScriptId === script.id) setFleetScriptId('');
+        }} runner={scriptRunner(script)}/>}
       {view === 'new-script' && <ScriptView key="new-script" sourceLimit={scriptSourceLimit}
         onCancel={() => {
           setScriptId(script?.id || scripts[0]?.id || '');
@@ -487,7 +608,7 @@ function App() {
         </div>
         {fleetScript && scriptRunner(fleetScript, true)}
       </section>}
-      {view === 'updates' && <Fleet key={project} servers={server ? [server] : []} profiles={profiles} runs={runs} project={project} showError={showError} renderRunTerminal={renderRunTerminal}/>}
+      {view === 'updates' && <Fleet key={project} servers={server ? [server] : []} profiles={profiles} runs={runs} project={project} projectOwner={owner} showError={showError} renderRunTerminal={renderRunTerminal}/>}
       {inServerTerminal && !serverTerminals.length && <div className="tool-empty">
         <TerminalIcon size={32}/><h2>SSH terminal</h2>
         {openingTerminals[project] ? <p role="status">Connecting to {server.title}…</p> :
@@ -521,10 +642,13 @@ function App() {
           return <TerminalView key={terminalId} terminalId={terminalId} serverId={item.serverId}
             label={inFleetTerminal ? title : name || 'SSH ' + number}
             visible={terminalGroup.panes.includes(item)} autoFocus={terminalId === selectedTerminal}
-            hasSudoPassword={profiles[item.serverId]?.hasSudoPassword} showError={showError}
+            rebootRequired={terminalReboots[terminalId] === true}
+            hasSudoPassword={(isLocalId(item.serverId) || (item.owner ?? owner) === owner ? profiles[item.serverId]
+              : fleetProfiles[JSON.stringify([item.owner, item.serverId])])?.hasSudoPassword} showError={showError}
             hasChat={Boolean(terminalChat)} newChat={() => newTerminalChat(item)}
             chat={terminalChat && <Chat key={terminalChat.id} compact thread={terminalChat}
-              server={servers.find(server => server.id === item.serverId)} busy={busy[terminalChat.id]}
+              server={isLocalId(item.serverId) || (item.owner ?? owner) === owner ? servers.find(server => server.id === item.serverId)
+                : fleetServers.find(server => server.serverId === item.serverId && server.owner === item.owner)} busy={busy[terminalChat.id]}
               delta={deltas[terminalChat.id]} send={(message, model, replay) => send(message, model, terminalChat, replay)}
               chooseModel={model => chooseModel(model, terminalChat.id)} modelSettings={modelSettings}/>}
             close={() => closeTerminal(item)}/>;
@@ -535,8 +659,10 @@ function App() {
       server={modal === 'add-local' ? undefined : settingsServer}
       profile={modal === 'edit-local' ? profiles[settingsServerId] : undefined}
       save={saveLocal} remove={modal !== 'add-local' ? removeLocal : undefined} removeOnly={modal === 'remove-local'}/>
-      : modal && <SettingsDialog key={modal} type={modal} close={() => setModal('')} server={settingsServer} profile={profiles[settingsServerId]}
+      : modal === 'remote' ? <RemoteControlDialog request={request} close={() => setModal('')}/>
+      : modal && <SettingsDialog key={modal} type={modal} close={() => setModal('')} openRemote={() => setModal('remote')} server={settingsServer} profile={profiles[settingsServerId]}
       light={light} theme={setLight} login={login} apiOrigin={apiOrigin} defaultOrigin={defaultOrigin}
+      appThemeId={appThemeId} setAppThemeId={setAppThemeId}
       modelSettings={modelSettings} saveModelSettings={async values => {
         setModelSettings(await request('saveModelSettings', values));
       }}
@@ -545,12 +671,13 @@ function App() {
         applyAccountInventory(result.account);
       }}
       disconnect={signedIn ? disconnect : undefined}
+      removeServer={modal === 'ssh' ? removeBackupServer : undefined}
       saveProfile={async values => {
         const profile = await request('profile', { id: settingsServerId, ...values });
         setAccountProfiles(old => ({ ...old, [settingsServerId]: profile }));
       }}/>}
     {scriptReviews[0] && <ScriptReview key={scriptReviews[0].id} review={scriptReviews[0]} showError={showError}/>}
-  </div>;
+  </div></TerminalThemeContext.Provider>;
 }
 
 function Dashboard({ url, partition, visible }) {
@@ -607,7 +734,7 @@ function scriptDescription(script) {
   return '';
 }
 
-function ScriptView({ script, sourceLimit, onSave, onCancel, runner }) {
+function ScriptView({ script, sourceLimit, onSave, onDelete, onCancel, runner }) {
   const creating = !script;
   const [draft, setDraft] = useState(() => creating ? { name: '', source: '#!/bin/sh\n' } : null);
   const [busy, setBusy] = useState(false);
@@ -625,21 +752,34 @@ function ScriptView({ script, sourceLimit, onSave, onCancel, runner }) {
     } catch (error) { setError(error.message); }
     finally { setBusy(false); }
   }
-  return <section className="script-view">
+  async function remove() {
+    if (!window.confirm(`Delete “${script.name}” from Scripts?`)) return;
+    setBusy(true);
+    setError('');
+    try { onDelete(await request('deleteScript', { id: script.id, revision: script.revision })); }
+    catch (error) { setError(error.message); }
+    finally { setBusy(false); }
+  }
+  return <section className={'script-view' + (draft ? ' editing' : '')}>
     <div className="script-heading">
       <h1>{creating ? 'New script' : script.name}</h1>
-      {!creating && !draft && <button className="nav" onClick={() => {
-        const { id, revision, name, source } = script;
-        setDraft({ id, revision, source, name: copy ? name.replace(/\.sh$/, '-custom.sh') : name });
-      }}>{copy ? 'Edit a copy' : 'Edit script'}</button>}
     </div>
     {description && <p className="muted">{description}</p>}
     {!creating && !draft && runner}
+    {!creating && !draft && <div className="script-source-actions">
+      <button className="nav" disabled={busy} onClick={() => {
+        const { id, revision, name, source } = script;
+        setDraft({ id, revision, source, name: copy ? name.replace(/\.sh$/, '-custom.sh') : name });
+      }}>{copy ? 'Edit a copy' : 'Edit script'}</button>
+      {!copy && <button type="button" className="icon" title="Delete script" aria-label={`Delete script ${script.name}`}
+        disabled={busy} onClick={remove}><Trash2 size={16}/></button>}
+    </div>}
+    {!draft && error && <p role="alert" className="notice">{error}</p>}
     {draft ? <form className="script-editor" onSubmit={save}>
       <label>Filename<input value={draft.name} placeholder={creating ? 'my-script.sh' : undefined} autoFocus={creating}
         required maxLength={79} disabled={busy}
         onChange={event => setDraft({ ...draft, name: event.target.value })}/></label>
-      <label>Shell script source<textarea value={draft.source} required maxLength={sourceLimit}
+      <label className="script-source-field">Shell script source<textarea value={draft.source} required maxLength={sourceLimit}
         spellCheck={false} disabled={busy} onChange={event => setDraft({ ...draft, source: event.target.value })}/></label>
       {error && <p role="alert" className="notice">{error}</p>}
       <div className="script-review-actions">
@@ -653,7 +793,6 @@ function ScriptView({ script, sourceLimit, onSave, onCancel, runner }) {
 function ScriptRunner({ script, servers, profiles, fleet, addLocal, runs, setRuns, updateRuns, renderRunTerminal }) {
   const [selected, setSelected] = useState([]);
   const [filter, setFilter] = useState('');
-  const [concurrency, setConcurrency] = useState(3);
   const [preflightChoice, setPreflightChoice] = useState(null);
   const preflight = script.preflight;
   const preflightEnabled = preflightChoice?.script === script ? preflightChoice.enabled : Boolean(preflight?.defaultEnabled);
@@ -661,18 +800,21 @@ function ScriptRunner({ script, servers, profiles, fleet, addLocal, runs, setRun
   const run = Object.values(runs).reverse().find(run => run.scriptId === script.id);
   const eligible = item => profiles[item.id]?.inventoryAddress === item.ip_address && Boolean(profiles[item.id]);
   const targets = servers.filter(item => eligible(item) && selected.includes(item.id));
-  const visible = servers.filter(item => String(item.title).toLowerCase().includes(filter.trim().toLowerCase()));
+  const visible = servers.filter(item => (item.title + ' ' + (item.group || '')).toLowerCase().includes(filter.trim().toLowerCase()));
+  const groups = fleet ? [...new Set(visible.map(item => item.owner || ''))] : [''];
   const selectable = visible.filter(eligible);
   async function start(event) {
     event.preventDefault();
     const runId = makeId();
-    const rows = targets.map(({ id, title }) => ({ id, title, status: 'Queued' }));
+    const rows = targets.map(({ id, serverId, owner, title, group }) => ({ id, serverId: serverId || id, owner,
+      title: fleet && group ? group + ' · ' + title : title, status: 'Queued' }));
     setRuns(old => ({ ...old, [runId]: { id: runId, scriptId: script.id, pending: true, rows } }));
     let message = '';
     try {
       const ids = targets.map(item => item.id);
-      if (upgrade) await request('batch', { ids, concurrency, parallel: fleet });
-      else if (!await request('runScripts', { id: script.id, revision: script.revision, serverIds: ids, runId, preflightEnabled, fleet })) {
+      const scope = fleet ? { targets: targets.map(item => ({ id: item.serverId || item.id, owner: item.owner || '' })) } : {};
+      if (upgrade) await request('batch', { ids, ...scope, parallel: fleet });
+      else if (!await request('runScripts', { id: script.id, revision: script.revision, serverIds: ids, ...scope, runId, preflightEnabled })) {
         message = 'Run canceled.';
       } else setPreflightChoice(choice => choice?.script === script ? null : choice);
     } catch (error) { message = error.message; }
@@ -691,21 +833,23 @@ function ScriptRunner({ script, servers, profiles, fleet, addLocal, runs, setRun
           <button type="button" className="nav" disabled={!selected.length || run?.pending} onClick={() => setSelected([])}>Clear</button>
         </div>
         <div className="script-targets" role="group" aria-label="Servers">
-          {visible.map(item => <label key={item.id}>
+          {groups.map(scopeOwner => <section key={scopeOwner} aria-label={fleet ? (visible.find(item => (item.owner || '') === scopeOwner)?.group || 'Local') + ' servers' : undefined}>
+            {fleet && <h3 className="script-target-group">{visible.find(item => (item.owner || '') === scopeOwner)?.group || 'Local'}</h3>}
+            {visible.filter(item => !fleet || (item.owner || '') === scopeOwner).map(item => <label key={item.id}>
             <input type="checkbox" checked={eligible(item) && selected.includes(item.id)} disabled={!eligible(item) || run?.pending}
               onChange={event => setSelected(old => event.target.checked ? [...old, item.id] : old.filter(id => id !== item.id))}/>
             <span>{item.title}</span><small>{eligible(item) ? profiles[item.id].host : 'SSH setup required'}</small>
           </label>)}
+          </section>)}
           {!visible.length && <p className="muted">No matching servers.</p>}
         </div>
         {preflight && <PreflightOption plan={preflight} enabled={preflightEnabled} disabled={run?.pending}
           onChange={enabled => setPreflightChoice({ script, enabled })}/>}
         <div className="script-target-toolbar">
-          {upgrade && <label>Concurrent sessions <input type="number" min="1" max="8" value={concurrency}
-            onChange={event => setConcurrency(event.target.value)}/></label>}
           <button className="primary" disabled={!targets.length || run?.pending}>
-            {run?.pending ? 'Run in progress…' : upgrade ? 'Run preflight' : targets.length
-              ? 'Review run on ' + targets.length + (targets.length === 1 ? ' server' : ' servers') : 'Review run'}
+            {run?.pending ? 'Run in progress…' : targets.length
+              ? (upgrade ? 'Run preflight on ' : 'Review run on ') + targets.length + (targets.length === 1 ? ' server' : ' servers')
+              : upgrade ? 'Run preflight' : 'Review run'}
           </button>
           {upgrade && <button type="button" className="nav" onClick={() => request('stopBatch').catch(() => {})}>
             Stop starting updates
@@ -720,7 +864,7 @@ function ScriptRunner({ script, servers, profiles, fleet, addLocal, runs, setRun
           <summary>{row.title}<span role="status">{row.status}</span></summary>
           {row.output && <TerminalOutput source={row.output}/>}
         </details>
-        {renderRunTerminal(run.id, row.id)}
+        {renderRunTerminal(run.id, row.serverId || row.id, row.owner)}
       </div>)}
     </div>}
   </form>;
@@ -811,6 +955,8 @@ function ChatCopyButton({ text, label }) {
 }
 
 function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings, compact }) {
+  const remoteBusy = thread?.remote && ['queued', 'streaming', 'awaiting_approval'].includes(thread.generation?.status);
+  busy = busy || remoteBusy;
   const [message, setMessage] = useState('');
   const [catalog, setCatalog] = useState(null);
   const [draftModel, setDraftModel] = useState('');
@@ -873,7 +1019,9 @@ function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings, c
             <ChatCopyButton text={item.content} label="Copy message"/>
           </div>
       </article>; })}
-        {busy && <article className="assistant"><b>Assistant</b><ChatContent content={delta || 'Waiting for response…'}/></article>}
+        {busy && !thread?.remote && <article className="assistant"><b>Assistant</b><ChatContent content={delta || 'Waiting for response…'}/></article>}
+        {thread?.remote && thread.generation?.status === 'awaiting_approval' && <p role="status">Waiting for desktop action review…</p>}
+        {thread?.remote && thread.generation?.error && <p role="alert">{thread.generation.error}</p>}
         <span ref={end}/></div>}
     </div>
     <form className="composer" onSubmit={submit}>
@@ -889,7 +1037,7 @@ function Chat({ thread, server, busy, delta, send, chooseModel, modelSettings, c
         </select><ChevronDown size={13}/></label> : <small className="muted" title={catalog?.error}>
           {catalog?.model || (catalog ? 'Local model' : '')}
         </small>}
-        {busy ? <button type="button" className="send" aria-label="Stop reply" onClick={() => request('stopChat', { id: thread.id }).catch(() => {})}><Square size={14}/></button>
+        {busy ? <button type="button" className="send" aria-label="Stop reply" onClick={() => request('stopChat', { id: thread.id, generationId: thread.generation?.id }).catch(() => {})}><Square size={14}/></button>
           : <button className="send" disabled={!message.trim()} aria-label="Send message"><ArrowUp size={20}/></button>}
       </div>
     </form>
@@ -960,16 +1108,17 @@ function ServerPromptField({ profile, disabled }) {
   </label>;
 }
 
-function SettingsDialog({ type, close, server, profile, light, theme, login, apiOrigin, defaultOrigin, disconnect, saveProfile,
-  modelSettings, saveModelSettings, importCredentials }) {
+function SettingsDialog({ type, close, openRemote, server, profile, light, theme, login, apiOrigin, defaultOrigin, disconnect, saveProfile,
+  modelSettings, saveModelSettings, importCredentials, appThemeId, setAppThemeId, removeServer }) {
   const [error, setError] = useState('');
   const [working, setSaving] = useState(false);
   const [transferring, setTransferring] = useState(false);
   const saving = working || transferring;
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const [instance, setInstance] = useState(apiOrigin && apiOrigin !== defaultOrigin ? 'self-hosted' : 'cloud');
   const [baseUrl, setBaseUrl] = useState(modelSettings.baseUrl);
   const [modelOptions, setModelOptions] = useState([]);
-  const title = {login: `Connect ${appName}`, ssh: 'SSH connection', settings: 'Settings'}[type];
+  const title = confirmRemove ? 'Remove backup server' : {login: `Connect ${appName}`, ssh: 'SSH connection', settings: 'Settings'}[type];
   useEffect(() => {
     if (type !== 'settings' || !bridge) return;
     let mounted = true;
@@ -984,11 +1133,13 @@ function SettingsDialog({ type, close, server, profile, light, theme, login, api
     setSaving(true);
     const values = Object.fromEntries(new FormData(event.currentTarget));
     try {
-      if (type === 'login') await login({ ...values, rememberMe: values.rememberMe === 'on' });
+      if (confirmRemove) await removeServer();
+      else if (type === 'login') await login({ ...values, rememberMe: values.rememberMe === 'on' });
       else if (type === 'ssh') await saveProfile(values);
       else {
         await saveModelSettings({ baseUrl: values.baseUrl, defaultModelId: values.defaultModelId, systemPrompt: values.systemPrompt });
         theme(values.theme === 'light');
+        setAppThemeId(getAppTheme(values.appTheme).id);
       }
       close();
     } catch (error) { setError(error.message); }
@@ -1001,7 +1152,7 @@ function SettingsDialog({ type, close, server, profile, light, theme, login, api
     catch (error) { setError(error.message); }
     finally { setSaving(false); }
   }
-  return <div className="overlay"><form className="dialog" onSubmit={submit} role="dialog" aria-modal="true" aria-label={title}>
+  return <div className="overlay"><form className={'dialog' + (type === 'settings' ? ' settings-dialog' : '')} onSubmit={submit} role="dialog" aria-modal="true" aria-label={title}>
     <div className="dialog-title"><h2>{title}</h2><button type="button" className="icon" disabled={saving} onClick={close} aria-label="Close"><X size={18}/></button></div>
     {type === 'login' && <>
       <label>API instance<select name="instance" value={instance} disabled={saving} onChange={event => setInstance(event.target.value)}>
@@ -1015,40 +1166,57 @@ function SettingsDialog({ type, close, server, profile, light, theme, login, api
       <label>Forge API key (optional)<input name="forgeKey" type="password" disabled={saving}/></label>
       <label className="remember-login"><input name="rememberMe" type="checkbox" disabled={saving}/> Remember me on this device</label>
     </>}
-    {type === 'ssh' && <>
-      <label>SSH host or alias<input name="host" required defaultValue={profile?.host || server?.ip_address} autoFocus/></label>
-      <label>SSH user (optional with alias)<input name="user" defaultValue={profile ? profile.user : 'forge'}/></label>
-      <label>Port (optional with alias)<input name="port" type="number" min="1" max="65535" defaultValue={profile?.port}/></label>
+    {type === 'ssh' && (confirmRemove ? <p>Remove {server.title} from this device and close its SSH sessions? Its chats will move to General Chats. Saved SSH credentials and the remote server will be kept. Signing in again or refreshing servers can restore this entry.</p> : <>
+      <label>SSH host or alias<input name="host" required defaultValue={profile?.host || server?.ip_address} autoFocus disabled={saving}/></label>
+      <label>SSH user (optional with alias)<input name="user" defaultValue={profile ? profile.user : 'forge'} disabled={saving}/></label>
+      <label>Port (optional with alias)<input name="port" type="number" min="1" max="65535" defaultValue={profile?.port} disabled={saving}/></label>
       <SudoPasswordFields saved={profile?.hasSudoPassword} disabled={saving}/>
       <ServerPromptField profile={profile} disabled={saving}/>
       <p>The target must already be trusted in OpenSSH known hosts.</p>
-    </>}
-    {type === 'settings' && <>
-      <CredentialTransfer request={request} disabled={saving} setBusy={setTransferring} imported={importCredentials}/>
-      <label>Theme<select name="theme" disabled={saving} defaultValue={light ? 'light' : 'dark'}><option value="dark">Dark</option><option value="light">Light</option></select></label>
-      <label>LM Studio API base URL<input name="baseUrl" type="url" value={baseUrl} onChange={event => setBaseUrl(event.target.value)}
-        placeholder="http://127.0.0.1:1234/v1" aria-describedby="model-base-url-hint" disabled={saving}/>
-        <span id="model-base-url-hint" className="muted">Leave blank to use OPENAI_BASE_URL or the default shown above.</span>
-      </label>
-      <label>Default chat model<input name="defaultModelId" list="default-chat-models" defaultValue={modelSettings.defaultModelId}
-        placeholder="Automatic" aria-describedby="default-model-hint" spellCheck={false} disabled={saving}/>
-        <span id="default-model-hint" className="muted">Select or enter a model ID. Leave blank to use automatic selection.</span>
-      </label>
-      <datalist id="default-chat-models">
-        {baseUrl.trim() === modelSettings.baseUrl && modelOptions.map(id => <option key={id} value={id}/>)}
-      </datalist>
-      <label>Default model prompt
-        <textarea name="systemPrompt" rows={6} maxLength={16000} defaultValue={modelSettings.systemPrompt} disabled={saving}/>
-        <span className="muted">Used unless a server has a custom prompt. Leave blank to restore the built-in default. Action and approval instructions are always included.</span>
-      </label>
-      {disconnect && <>
-        <label>Connected API<input value={apiOrigin} readOnly/></label>
-        <button type="button" className="nav" disabled={saving} onClick={() => leave(true)}><Server size={16}/> Switch API instance</button>
-        <button type="button" className="nav" disabled={saving} onClick={() => leave(false)}>Sign out</button>
-      </>}
-    </>}
-    {error && <div className="notice">{error}</div>}
-    <button className="primary" disabled={saving}>{saving ? 'Working…' : type === 'login' ? 'Sign in' : 'Save settings'}</button>
+    </>)}
+    {type === 'settings' && <div className="settings-columns">
+      <div className="settings-fields">
+        <label>App theme<select name="appTheme" disabled={saving} defaultValue={appThemeId}>
+          {appThemes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        <label>Mode<select name="theme" disabled={saving} defaultValue={light ? 'light' : 'dark'}><option value="dark">Dark</option><option value="light">Light</option></select></label>
+        <label>LM Studio API base URL<input name="baseUrl" type="url" value={baseUrl} onChange={event => setBaseUrl(event.target.value)}
+          placeholder="http://127.0.0.1:1234/v1" aria-describedby="model-base-url-hint" disabled={saving}/>
+          <span id="model-base-url-hint" className="muted">Leave blank to use the default shown above.</span>
+        </label>
+        <label>Default chat model<input name="defaultModelId" list="default-chat-models" defaultValue={modelSettings.defaultModelId}
+          placeholder="Automatic" aria-describedby="default-model-hint" spellCheck={false} disabled={saving}/>
+          <span id="default-model-hint" className="muted">Select or enter a model ID. Leave blank to use automatic selection.</span>
+        </label>
+        <datalist id="default-chat-models">
+          {baseUrl.trim() === modelSettings.baseUrl && modelOptions.map(id => <option key={id} value={id}/>)}
+        </datalist>
+        <label>Default model prompt
+          <textarea name="systemPrompt" rows={6} maxLength={16000} defaultValue={modelSettings.systemPrompt} disabled={saving}/>
+          <span className="muted">Used unless a server has a custom prompt. Leave blank to restore the built-in default. Action and approval instructions are always included.</span>
+        </label>
+        {disconnect && <>
+          <label>Connected API<input value={apiOrigin} readOnly/></label>
+          <button type="button" className="nav" disabled={saving} onClick={() => leave(true)}><Server size={16}/> Switch API instance</button>
+          <button type="button" className="nav" disabled={saving} onClick={() => leave(false)}>Sign out</button>
+        </>}
+      </div>
+      <div className="settings-transfer">
+        <CredentialTransfer request={request} disabled={saving} setBusy={setTransferring} imported={importCredentials}/>
+        <section className="settings-remote"><h3>Remote control</h3>
+          <p>Pair mobile devices, approve their scripts, and allow or deny terminal access.</p>
+          <button type="button" className="nav" disabled={saving} onClick={openRemote}><KeyRound size={16}/> Manage remote devices</button>
+        </section>
+      </div>
+    </div>}
+    {error && <div className="notice" role="alert">{error}</div>}
+    <div className="local-server-actions">
+      {removeServer && <button type="button" className="nav" disabled={saving} onClick={() => {
+        setError('');
+        setConfirmRemove(!confirmRemove);
+      }}>{confirmRemove ? 'Cancel' : 'Remove server'}</button>}
+      <button className="primary" disabled={saving}>{saving ? 'Working…' : confirmRemove ? 'Remove server' : type === 'login' ? 'Sign in' : 'Save settings'}</button>
+    </div>
   </form></div>;
 }
 
@@ -1067,9 +1235,11 @@ function copyBufferText(buffer, cols) {
   return parts.join('').replace(/\n+$/, '');
 }
 
-function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, hasSudoPassword, showError, hasChat, newChat, chat }) {
+function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, rebootRequired, hasSudoPassword, showError, hasChat, newChat, chat }) {
+  const terminalTheme = useContext(TerminalThemeContext);
   const host = useRef(null);
   const instance = useRef(null);
+  const highlighting = useRef(null);
   const [sudoPrompt, setSudoPrompt] = useState(null);
   const [fillingSudo, setFillingSudo] = useState(false);
   const [rebooting, setRebooting] = useState(false);
@@ -1078,10 +1248,11 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
   const chatPanelId = useId();
   const copiedTimeout = useRef(null);
   useEffect(() => {
-    const terminal = new Terminal({ fontSize: 13, cursorBlink: true, theme: terminalTheme, allowProposedApi: true });
+    const terminal = new Terminal({ fontFamily: '"Meslo Terminal", Menlo, Monaco, Consolas, "Liberation Mono", monospace', fontSize: 14, cursorBlink: true, theme: terminalTheme, allowProposedApi: true });
     const fit = new FitAddon();
     terminal.loadAddon(fit); terminal.open(host.current);
-    const highlighting = highlightTerminal(terminal);
+    const syntax = highlightTerminal(terminal, terminalTheme);
+    highlighting.current = syntax;
     instance.current = terminal;
     const data = terminal.onData(data => request('terminalWrite', { terminalId, data }).catch(() => {}));
     const resize = terminal.onResize(({ cols, rows }) => request('terminalResize', { terminalId, cols, rows }).catch(() => {}));
@@ -1100,10 +1271,15 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
       resize.dispose();
       data.dispose();
       clearTimeout(copiedTimeout.current);
-      highlighting.dispose();
+      highlighting.current = null;
+      syntax.dispose();
       terminal.dispose();
     };
   }, [terminalId]);
+  useEffect(() => {
+    if (instance.current) instance.current.options.theme = terminalTheme;
+    highlighting.current?.setTheme(terminalTheme);
+  }, [terminalTheme]);
   useEffect(() => { if (visible && autoFocus) instance.current?.focus(); }, [visible, autoFocus]);
   async function fillSudo() {
     setFillingSudo(true);
@@ -1115,12 +1291,12 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
   }
   async function reboot() {
     setRebooting(true);
-    try { await request('terminalReboot', { id: serverId }); }
+    try { await request('terminalReboot', { id: serverId, terminalId }); }
     catch (error) { showError(error); }
     finally { setRebooting(false); }
   }
   function runCheck(check) {
-    request('terminalCheck', { id: serverId, check }).catch(showError);
+    request('terminalCheck', { id: serverId, terminalId, check }).catch(showError);
   }
   async function copyOutput() {
     const terminal = instance.current;
@@ -1138,9 +1314,14 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
       copiedTimeout.current = setTimeout(() => setCopied(false), 1500);
     } catch (error) { showError(error); }
   }
-  return <section className="terminal" hidden={!visible}>
+  return <section className="terminal" hidden={!visible}
+    style={{ backgroundColor: terminalTheme.background, color: terminalTheme.foreground,
+      '--terminal-hover': `color-mix(in srgb, ${terminalTheme.background}, ${terminalTheme.foreground} 10%)`,
+      '--terminal-border': `color-mix(in srgb, ${terminalTheme.background}, ${terminalTheme.foreground} 25%)` }}>
     <div className="terminal-toolbar">
-      {label && <span className="terminal-script-name" title={label}>{label}</span>}
+      {label && <button type="button" className="terminal-script-name" title={'Focus terminal: ' + label}
+        onClick={() => instance.current?.focus()}>{label}</button>}
+      {rebootRequired && <span className="terminal-reboot-status" role="status">Reboot required</span>}
       <div className="terminal-actions">
         <TerminalAction label="Fill sudo password" onClick={fillSudo}
           disabled={!sudoPrompt || !hasSudoPassword || fillingSudo}
@@ -1154,7 +1335,8 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
         <TerminalAction label="Recent warnings" onClick={() => runCheck('recent-warnings')}>
           <TriangleAlert size={16}/>
         </TerminalAction>
-        <TerminalAction label="Reboot server" onClick={reboot} disabled={rebooting}>
+        <TerminalAction label={rebootRequired ? 'Reboot server (reboot required)' : 'Reboot server'}
+          attention={rebootRequired} onClick={reboot} disabled={rebooting}>
           <RotateCw size={16}/>
         </TerminalAction>
         <TerminalAction label={chatExpanded ? 'Collapse chat' : hasChat ? 'Expand chat' : 'New chat'}
@@ -1186,8 +1368,14 @@ function Files({ server, home, openLog }) {
   const [selection, setSelection] = useState({});
   const [errors, setErrors] = useState({});
   const [transfers, setTransfers] = useState([]);
+  const [folderForm, setFolderForm] = useState(null);
+  const [working, setWorking] = useState({});
+  const [refreshingRemote, setRefreshingRemote] = useState(false);
+  const [dropTarget, setDropTarget] = useState('');
   const [split, setSplit] = useState(50);
   const splitRoot = useRef(null);
+  const directories = useRef({});
+  directories.current = { local: local.directory, remote: remote.directory };
   const selectedRemote = remote.entries.find(item => item.name === selection.remote);
   async function list(side, directory) {
     try {
@@ -1199,24 +1387,74 @@ function Files({ server, home, openLog }) {
     }
   }
   useEffect(() => { list('local', home); list('remote', '.'); }, []);
+  async function refreshRemote() {
+    setRefreshingRemote(true);
+    try { await list('remote', remote.directory); }
+    finally { setRefreshingRemote(false); }
+  }
   useEffect(() => bridge?.subscribe(event => {
     if (event.type === 'transfer') setTransfers(old => old.map(item => item.id === event.transferId
-      ? { ...item, status: event.status, percent: event.percent, speed: event.speed } : item));
+      ? { ...item, status: event.status, percent: event.percent, speed: event.speed, file: event.file } : item));
   }), []);
-  async function transfer(side, name) {
-    if (!name || remote.directory === '.') return;
-    const localPath = local.directory.replace(/\/$/, '') + '/' + name;
-    const remotePath = remote.directory.replace(/\/$/, '') + '/' + name;
+  const join = (directory, name) => directory.replace(/\/$/, '') + '/' + name;
+  async function transfer(side, item, destination, source) {
+    if (!item || !['-', 'd'].includes(item.kind) || remote.directory === '.') return;
+    source ||= side === 'local' ? local.directory : remote.directory;
+    destination ||= side === 'local' ? remote.directory : local.directory;
+    const { name, kind } = item;
+    const localPath = join(side === 'local' ? source : destination, name);
+    const remotePath = join(side === 'local' ? destination : source, name);
     const direction = side === 'local' ? 'upload' : 'download';
     const id = makeId();
     setTransfers(old => [{ id, name, status: 'Awaiting approval' }, ...old]);
     let status;
     try {
-      status = await request('transfer', { id: server.id, transferId: id, direction, local: localPath, remote: remotePath })
+      status = await request('transfer', { id: server.id, transferId: id, direction, local: localPath, remote: remotePath, kind })
         ? 'Completed' : 'Canceled';
     } catch (error) { status = /aborted/i.test(error.message) ? 'Canceled' : error.message; }
     setTransfers(old => old.map(item => item.id === id ? {...item, status} : item));
-    if (status === 'Completed') await list(side === 'local' ? 'remote' : 'local', side === 'local' ? remote.directory : local.directory);
+    if (status === 'Completed') {
+      const targetSide = side === 'local' ? 'remote' : 'local';
+      await list(targetSide, directories.current[targetSide]);
+    }
+  }
+  function dragOver(event, side, directory) {
+    const from = side === 'local' ? 'remote' : 'local';
+    if (directory === '.' || !event.dataTransfer.types.includes('application/x-transformable-' + from)) return;
+    event.preventDefault(); event.stopPropagation();
+    event.dataTransfer.dropEffect = 'copy';
+    setDropTarget(side + ':' + directory);
+  }
+  function drop(event, side, directory) {
+    event.preventDefault(); event.stopPropagation(); setDropTarget('');
+    const from = side === 'local' ? 'remote' : 'local';
+    try {
+      const source = JSON.parse(event.dataTransfer.getData('application/x-transformable-' + from));
+      if (source.serverId === server.id && source.directory.startsWith('/') && source.name && !source.name.includes('/') && directory !== '.') {
+        transfer(from, source, directory, source.directory);
+      }
+    } catch { /* Ignore drops from other applications or panes. */ }
+  }
+  async function createFolder(event) {
+    event.preventDefault();
+    const { side, directory } = folderForm;
+    const name = new FormData(event.currentTarget).get('name');
+    setWorking(old => ({ ...old, [side]: true }));
+    try {
+      if (await request('createFolder', { id: server.id, side, directory, name })) {
+        setFolderForm(null); await list(side, directories.current[side]);
+      }
+    } catch (error) { setErrors(old => ({ ...old, [side]: error.message })); }
+    finally { setWorking(old => ({ ...old, [side]: false })); }
+  }
+  async function deleteFolder(side, item, directory) {
+    setWorking(old => ({ ...old, [side]: true }));
+    try {
+      if (await request('deleteFolder', { id: server.id, side, directory: join(directory, item.name) })) await list(side, directories.current[side]);
+    } catch (error) {
+      await list(side, directories.current[side]);
+      setErrors(old => ({ ...old, [side]: error.message }));
+    } finally { setWorking(old => ({ ...old, [side]: false })); }
   }
   return <section className="files"><div className="file-split" ref={splitRoot} style={{gridTemplateColumns: 'minmax(0,' + split + 'fr) 6px minmax(0,' + (100 - split) + 'fr)'}}>
     {[['local',local,HardDrive,'Local'],['remote',remote,Server,server.title]].map(([side, data, Icon, title]) => <React.Fragment key={side}>
@@ -1229,32 +1467,48 @@ function Files({ server, home, openLog }) {
           if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
           const rect = splitRoot.current.getBoundingClientRect();
           setSplit(Math.round(Math.max(25, Math.min(75, (event.clientX - rect.left) / rect.width * 100))));
-        }}/>}<div className="file-pane"
-      onDragOver={event => event.preventDefault()} onDrop={event => {
-        event.preventDefault();
-        const from = side === 'local' ? 'remote' : 'local';
-        const name = event.dataTransfer.getData('application/x-transformable-' + from);
-        if (name && data.directory !== '.') transfer(from, name);
-      }}>
+        }}/>}<div className={'file-pane' + (dropTarget === side + ':' + data.directory ? ' file-drop-target' : '')}
+      onDragOver={event => dragOver(event, side, data.directory)} onDrop={event => drop(event, side, data.directory)}
+      onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(''); }}>
       <h3><Icon size={17}/> {title}</h3>
       <form className="path" key={data.directory} onSubmit={event => { event.preventDefault(); list(side, new FormData(event.currentTarget).get('path')); }}>
         <button type="button" aria-label="Parent directory" onClick={() => list(side, data.directory.split('/').slice(0,-1).join('/') || '/')}><ArrowUp size={15}/></button>
         <input aria-label={title + ' path'} name="path" defaultValue={data.directory}/><button>Go</button>
+        {side === 'remote' && <button type="button" className="icon" aria-label="Refresh remote files" title="Refresh remote files"
+          disabled={refreshingRemote} aria-busy={refreshingRemote} onClick={refreshRemote}><RotateCw size={15}/></button>}
       </form>
       <div className="file-pane-actions">
-        <button className="transfer" disabled={!selection[side] || remote.directory === '.' || (side === 'remote' && selectedRemote?.kind !== '-')}
-          onClick={() => transfer(side, selection[side])}>{side === 'local' ? <ArrowUpFromLine size={15}/> : <ArrowDownToLine size={15}/>} {side === 'local' ? 'Upload →' : '← Download'}</button>
+        <button className="transfer" disabled={!data.entries.some(item => item.name === selection[side] && ['-', 'd'].includes(item.kind)) || remote.directory === '.'}
+          onClick={() => transfer(side, data.entries.find(item => item.name === selection[side]))}>{side === 'local' ? <ArrowUpFromLine size={15}/> : <ArrowDownToLine size={15}/>} {side === 'local' ? 'Upload →' : '← Download'}</button>
+        <button className="transfer" disabled={working[side] || data.directory === '.'}
+          onClick={() => { setErrors(old => ({ ...old, [side]: '' })); setFolderForm({ side, directory: data.directory }); }}><Plus size={15}/> New folder</button>
+        <button className="transfer" disabled={working[side] || !data.entries.some(item => item.name === selection[side] && item.kind === 'd')}
+          onClick={() => deleteFolder(side, data.entries.find(item => item.name === selection[side]), data.directory)}><Trash2 size={15}/> Delete folder</button>
         {side === 'remote' && <button className="transfer" disabled={!selectedRemote || remote.directory === '.'}
           onClick={() => openLog(remote.directory.replace(/\/$/, '') + '/' + selectedRemote.name)}><FileText size={15}/> Open as log</button>}
       </div>
+      {folderForm?.side === side && folderForm.directory === data.directory && <form className="new-folder" onSubmit={createFolder}>
+        <input name="name" aria-label={title + ' new folder name'} placeholder="Folder name" autoFocus required disabled={working[side]}/>
+        <button disabled={working[side]}>{working[side] ? 'Creating…' : 'Create'}</button>
+        <button type="button" disabled={working[side]} onClick={() => setFolderForm(null)} aria-label="Cancel new folder"><X size={15}/></button>
+      </form>}
+      <p className="file-hint">Drag files or folders to copy. Double-click a folder to open.</p>
       {errors[side] && <div className="notice" role="alert">{errors[side]}</div>}
       <div className="file-list"><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>
-        {[...data.entries].sort((a,b) => Number(b.kind === 'd') - Number(a.kind === 'd') || a.name.localeCompare(b.name)).map(item => <tr key={item.name} className={selection[side] === item.name ? 'selected' : ''}>
-          <td><button draggable={item.kind === '-'} onDragStart={event => event.dataTransfer.setData('application/x-transformable-' + side, item.name)} onClick={() => {
-            if (item.kind === 'd') list(side, data.directory.replace(/\/$/, '') + '/' + item.name);
-            else if (item.kind === '-' || (side === 'remote' && item.kind === 'l')) setSelection(old => ({ ...old, [side]: item.name }));
-          }}>{item.kind === 'd' && <Folder size={15}/>} {item.name}</button></td>
-          <td>{item.kind === '-' ? item.size : '—'}</td><td>{item.modified?.slice(0,16)}</td>
+        {[...data.entries].sort((a,b) => Number(b.kind === 'd') - Number(a.kind === 'd') || a.name.localeCompare(b.name)).map(item => <tr key={item.name}
+          className={[selection[side] === item.name ? 'selected' : '', dropTarget === side + ':' + join(data.directory, item.name) ? 'file-drop-target' : ''].filter(Boolean).join(' ')}
+          onClick={() => setSelection(old => ({ ...old, [side]: item.name }))}
+          onDragOver={item.kind === 'd' ? event => dragOver(event, side, join(data.directory, item.name)) : undefined}
+          onDrop={item.kind === 'd' ? event => drop(event, side, join(data.directory, item.name)) : undefined}>
+          <td><button draggable={['-', 'd'].includes(item.kind)} onDragStart={event => {
+            event.dataTransfer.effectAllowed = 'copy';
+            event.dataTransfer.setData('application/x-transformable-' + side, JSON.stringify({ ...item, directory: data.directory, serverId: server.id }));
+            setSelection(old => ({ ...old, [side]: item.name }));
+          }} onDragEnd={() => setDropTarget('')}
+          onDoubleClick={() => { if (item.kind === 'd') list(side, join(data.directory, item.name)); }}
+          onKeyDown={event => { if (item.kind === 'd' && event.key === 'Enter') { event.preventDefault(); list(side, join(data.directory, item.name)); } }}>
+            {item.kind === 'd' && <Folder size={15}/>} {item.name}</button></td>
+          <td>{item.kind === '-' ? item.size : '—'}</td><td>{formatFileModified(item.modified)}</td>
         </tr>)}
       </tbody></table></div>
     </div></React.Fragment>)}</div>
@@ -1268,21 +1522,21 @@ function Files({ server, home, openLog }) {
         </div>
         {active && <div className="transfer-progress">
           <progress max={100} value={item.percent} aria-label={`Transfer progress for ${item.name}`}/>
-          <span>{item.percent === undefined ? 'Connecting…' : `${item.percent}% · ${item.speed}`}</span>
+          <span>{item.percent === undefined ? 'Preparing…' : `${item.percent}%${item.speed ? ' · ' + item.speed : ''}`}</span>
         </div>}
+        {active && item.file && <div className="transfer-file">{item.file}</div>}
       </article>;
     }) : <p>No transfers</p>}</div>
   </section>;
 }
 
-function Fleet({ servers, profiles, runs, project, showError, login, renderRunTerminal }) {
+function Fleet({ servers, profiles, runs, project, projectOwner, showError, login, renderRunTerminal }) {
   const [selected, setSelected] = useState([]);
-  const [concurrency, setConcurrency] = useState(3);
   const [running, setRunning] = useState(false);
   const [check, setCheck] = useState('');
   async function start() {
     setRunning(true);
-    try { await request('batch', project ? { ids: [project] } : { ids: selected, concurrency }); }
+    try { await request('batch', { ids: project ? [project] : selected }); }
     catch (error) { showError(error); }
     finally { setRunning(false); }
   }
@@ -1290,7 +1544,6 @@ function Fleet({ servers, profiles, runs, project, showError, login, renderRunTe
     <h1>{project ? 'Server updates' : 'Fleet updates'}</h1>
     {!servers.length ? <div className="tool-empty"><Server size={32}/><p>Connect an account to load your servers.</p><button className="primary" onClick={login}>Connect {appName}</button></div> : <>
       <div className="fleet-actions">
-        {!project && <label>Concurrent sessions <input type="number" min="1" max="8" value={concurrency} onChange={event => setConcurrency(event.target.value)}/></label>}
         <button className="primary" disabled={running || (project ? !profiles[project] : !selected.length)} onClick={start}>Run preflight</button>
         <button onClick={() => request('stopBatch').catch(showError)}>Stop starting updates</button>
         {project && <button onClick={() => request('recheck', { id: project }).then(setCheck).catch(showError)}>Recheck</button>}</div>
@@ -1299,27 +1552,35 @@ function Fleet({ servers, profiles, runs, project, showError, login, renderRunTe
         <td><label>{!project && <input type="checkbox" disabled={!profiles[item.id]} checked={selected.includes(item.id)} onChange={event => setSelected(old => event.target.checked ? [...old,item.id] : old.filter(id => id !== item.id))}/>} {item.title}</label></td>
         <td>{item.ubuntu_version || '—'}</td><td>{profiles[item.id] ? 'Profile set' : 'Setup required'}</td><td>{item.last_update_check_at || '—'}</td></tr>)}</tbody></table>
     </>}
-    <UpdateRunHistory runs={runs} project={project} renderRunTerminal={renderRunTerminal}/>
+    <UpdateRunHistory runs={runs} project={project} projectOwner={projectOwner} renderRunTerminal={renderRunTerminal}/>
   </section>;
 }
 
-function UpdateRunHistory({ runs, project, renderRunTerminal }) {
+function UpdateRunHistory({ runs, project, projectOwner, renderRunTerminal }) {
   const [logs, setLogs] = useState([]);
-  const visibleRuns = project ? runs.filter(run => run.rows.some(row => row.id === project)) : runs;
+  const matches = row => !project || row.id === project && (isLocalId(project) || row.owner === projectOwner);
+  const visibleRuns = runs.filter(run => run.rows.some(matches));
   return <div className="update-run-history">
     <h2>Run history</h2>
     {!visibleRuns.length && <p className="muted">No update runs yet.</p>}
     {visibleRuns.map(run => <div className="run" key={run.id}><b>{new Date(run.started).toLocaleString()}</b>
-      <div className="run-rows">{run.rows.filter(row => !project || row.id === project).map(row => {
-        const key = run.id + row.id;
+      <div className="run-rows">{run.rows.filter(matches).map(row => {
+        const key = run.id + (row.key || row.id);
         return <div key={key}>
           <button type="button" className={logs.includes(key) ? 'selected' : ''} onClick={() => setLogs(old => old.includes(key) ? old.filter(id => id !== key) : [...old,key])}>{row.title}<span>{row.phase}</span></button>
-          {renderRunTerminal(run.id, row.id)}
+          {renderRunTerminal(run.id, row.id, row.owner)}
         </div>;
       })}</div>
-      <div className="logs">{run.rows.filter(row => logs.includes(run.id + row.id)).map(row => <div key={row.id}><b>{row.title}</b><TerminalOutput source={row.log || 'Waiting for output…'}/></div>)}</div>
+      <div className="logs">{run.rows.filter(row => matches(row) && logs.includes(run.id + (row.key || row.id))).map(row => <div key={row.key || row.id}><b>{row.title}</b><TerminalOutput source={row.log || 'Waiting for output…'}/></div>)}</div>
     </div>)}
   </div>;
 }
 
-createRoot(document.getElementById('root')).render(<App/>);
+// Load every terminal face before xterm measures cells or caches glyphs.
+Promise.all([
+  document.fonts.load('400 14px "Meslo Terminal"'),
+  document.fonts.load('700 14px "Meslo Terminal"'),
+  document.fonts.load('italic 400 14px "Meslo Terminal"'),
+  document.fonts.load('italic 700 14px "Meslo Terminal"'),
+]).catch(error => console.warn('Could not load the bundled terminal font; using a system fallback.', error))
+  .finally(() => createRoot(document.getElementById('root')).render(<App/>));

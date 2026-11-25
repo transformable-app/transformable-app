@@ -138,12 +138,12 @@ async function remoteList(profile, directory, signal) {
   directory = remotePath(directory);
   const lines = await sftp(profile, 'cd ' + sftpQuote(directory) + '\nls -lan', { signal });
   const entries = lines.flatMap(line => {
-    const match = /^([dl-])\S*\s+[\d?]+\s+\S+\s+\S+\s+(\d+)\s+(\S+\s+\S+\s+\S+)\s+(.*)$/.exec(line);
+    const match = /^([dlbcps-])\S*\s+[\d?]+\s+\S+\s+\S+\s+(\d+(?:,\s*\d+)?)\s+(\S+\s+\S+\s+\S+)\s+(.*)$/.exec(line);
     if (!match) return [];
     const [, kind, size, modified, raw] = match;
     const name = kind === 'l' ? raw.split(' -> ')[0] : raw;
     if (name === '.' || name === '..' || name.includes('/')) return [];
-    return [{ name, kind, size: Number(size), modified }];
+    return [{ name, kind, size: /^[bc]$/.test(kind) ? undefined : Number(size), modified }];
   });
   return { directory, entries };
 }
@@ -244,4 +244,17 @@ async function transferFile(profile, direction, local, remote, { signal, exclusi
   }
 }
 
-module.exports = { profileArgs, run, ssh, remotePath, remoteList, withTemp, readRemote, readRemoteTail, remoteMetadata, transferFile };
+async function remoteMkdir(profile, directory, signal) {
+  await sftp(profile, 'mkdir ' + sftpQuote(remotePath(directory)), { signal });
+}
+
+async function remoteRemove(profile, file, directory, signal) {
+  await sftp(profile, (directory ? 'rmdir ' : 'rm ') + sftpQuote(remotePath(file)), { signal });
+}
+
+async function remoteRename(profile, source, destination, signal) {
+  await sftp(profile, 'rename ' + sftpQuote(remotePath(source)) + ' ' + sftpQuote(remotePath(destination)), { signal });
+}
+
+module.exports = { profileArgs, run, ssh, remotePath, remoteList, withTemp, readRemote, readRemoteTail, remoteMetadata, transferFile,
+  remoteMkdir, remoteRemove, remoteRename };

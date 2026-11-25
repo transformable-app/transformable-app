@@ -1,24 +1,24 @@
 import { highlighter, shellPrompt, syntaxColor } from './terminalSyntax.js';
 
-function syntaxRanges(nodes, ranges, offset = 0, color) {
+function syntaxRanges(nodes, ranges, theme, offset = 0, color) {
   for (const node of nodes) {
     if (node.type === 'text') {
       const end = offset + node.value.length;
       if (color && offset < end) ranges.push({ start: offset, end, color });
       offset = end;
     } else {
-      offset = syntaxRanges(node.children, ranges, offset, syntaxColor(node) || color);
+      offset = syntaxRanges(node.children, ranges, theme, offset, syntaxColor(node, theme) || color);
     }
   }
   return offset;
 }
 
-function decorationsForLine(line, cols, cell) {
+function decorationsForLine(line, cols, cell, theme) {
   const text = line.translateToString(true, 0, cols);
   if (!text) return [];
   const ranges = [];
   const grammar = shellPrompt.test(text) ? 'shell' : 'output';
-  syntaxRanges(highlighter.highlight(grammar, text).children, ranges);
+  syntaxRanges(highlighter.highlight(grammar, text).children, ranges, theme);
 
   const decorations = [];
   let offset = 0;
@@ -43,7 +43,7 @@ function decorationsForLine(line, cols, cell) {
   return decorations;
 }
 
-export function highlightTerminal(terminal) {
+export function highlightTerminal(terminal, theme) {
   const visible = new Map();
   let frame;
 
@@ -66,7 +66,7 @@ export function highlightTerminal(terminal) {
     for (let row = start; row < end; row++) {
       const line = buffer.getLine(row);
       if (!line) continue;
-      const decorations = decorationsForLine(line, terminal.cols, cell);
+      const decorations = decorationsForLine(line, terminal.cols, cell, theme);
       const signature = JSON.stringify(decorations);
       const previous = visible.get(row);
       if (previous?.signature === signature) continue;
@@ -91,6 +91,10 @@ export function highlightTerminal(terminal) {
   ];
   schedule();
   return {
+    setTheme(colors) {
+      theme = colors;
+      schedule();
+    },
     dispose() {
       if (frame !== undefined) cancelAnimationFrame(frame);
       for (const subscription of subscriptions) subscription.dispose();

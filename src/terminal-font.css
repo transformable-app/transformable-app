@@ -1,0 +1,27 @@
+@font-face {
+  font-family: 'Meslo Terminal';
+  src: url('/fonts/meslo/MesloLGS-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: 'Meslo Terminal';
+  src: url('/fonts/meslo/MesloLGS-Bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: 'Meslo Terminal';
+  src: url('/fonts/meslo/MesloLGS-Italic.ttf') format('truetype');
+  font-weight: 400;
+  font-style: italic;
+}
+
+@font-face {
+  font-family: 'Meslo Terminal';
+  src: url('/fonts/meslo/MesloLGS-BoldItalic.ttf') format('truetype');
+  font-weight: 700;
+  font-style: italic;
+}

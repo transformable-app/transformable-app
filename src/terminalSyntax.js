@@ -34,28 +34,26 @@ highlighter.register('shell', () => ({
   contains: [{ begin: shellPrompt, beginScope: 'meta', end: /$/, subLanguage: 'bash' }, ...outputTokens],
 }));
 highlighter.registerAlias('shell', ['console', 'shellsession', 'shell-session', 'bash-session']);
-const { yellow, green, brightYellow, magenta, cyan, brightBlue, brightBlack, red } = terminalTheme;
-
 const syntaxColors = {
-  'hljs-keyword': yellow,
-  'hljs-built_in': yellow,
-  'hljs-meta': yellow,
-  'hljs-heading': yellow,
-  'hljs-warning': yellow,
-  'hljs-string': green,
-  'hljs-literal': green,
-  'hljs-addition': green,
-  'hljs-number': brightYellow,
-  'hljs-variable': magenta,
-  'hljs-address': magenta,
-  'hljs-attr': cyan,
-  'hljs-title': cyan,
-  'hljs-path': brightBlue,
-  'hljs-comment': brightBlack,
-  'hljs-error': red,
-  'hljs-deletion': red,
+  'hljs-keyword': 'yellow',
+  'hljs-built_in': 'yellow',
+  'hljs-meta': 'yellow',
+  'hljs-heading': 'yellow',
+  'hljs-warning': 'yellow',
+  'hljs-string': 'green',
+  'hljs-literal': 'green',
+  'hljs-addition': 'green',
+  'hljs-number': 'brightYellow',
+  'hljs-variable': 'magenta',
+  'hljs-address': 'magenta',
+  'hljs-attr': 'cyan',
+  'hljs-title': 'cyan',
+  'hljs-path': 'brightBlue',
+  'hljs-comment': 'brightBlack',
+  'hljs-error': 'red',
+  'hljs-deletion': 'red',
 };
 
-export function syntaxColor(node) {
-  return node.properties.className?.map(name => syntaxColors[name]).find(Boolean);
+export function syntaxColor(node, theme = terminalTheme) {
+  return node.properties.className?.map(name => theme[syntaxColors[name]]).find(Boolean);
 }

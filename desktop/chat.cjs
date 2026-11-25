@@ -135,6 +135,7 @@ async function chat(payload, publish, approveProposal, scripts, modelSettings = 
     resolveSystemPrompt(modelSettings, payload.serverId),
     payload.serverId ? serverInstructions : 'To inspect a file on a server, the user must attach that server to the chat.',
     scriptInstructions,
+    modelSettings.remotePolicy || '',
     'Saved scripts available for approval (JSON): ' + JSON.stringify(scripts)
   ].filter(Boolean).join('\n') },
     ...payload.messages.slice(-30).map(({ role, content }) => ({

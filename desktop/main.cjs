@@ -16,6 +16,10 @@ const { signInDashboard, clearDashboardCookies } = require('./dashboard.cjs');
 const { startProcessMonitor } = require('./process-monitor.cjs');
 const { detectLogs, readLog, readLogWithPassword, createLogRecorder } = require('./server-logs.cjs');
 const { maxFileBytes, transferPassword, collectCredentials, encryptCredentials, decryptCredentials, mergeCredentials } = require('./credential-transfer.cjs');
+const { migrateBackups, backupTitle, backupList } = require('./server-backups.cjs');
+const { createRemoteControl, scriptVersion } = require('./remote-control.cjs');
+const { createRemoteChat } = require('./remote-chat.cjs');
+const { folderPath, childFolder, createLocalFolder, createRemoteFolder, deleteLocalFolder, deleteRemoteFolder, transferDirectory } = require('./folders.cjs');
 
 // Keep the existing state directory when changing the displayed app name.
 app.setPath('userData', app.getPath('userData'));
@@ -33,6 +37,8 @@ const terminalChecks = new Map([
 const transfers = new Map();
 const scriptReviews = new Map();
 let window, state, storage, token, owner, inventory = new Map(), activeBatch;
+// The API login is independent of the account selected for SSH operations.
+let signedInOwner, signedInInventory = new Map();
 let pendingRequests = 0;
 let loginPending = false;
 let disconnectPending = false;
@@ -42,6 +48,15 @@ let inventoryRefresh;
 let restoreLogin;
 let companyName = '';
 let credentialTransferPending = false;
+let remoteControl;
+let remoteChat;
+let remoteControlError = '';
+const runningScriptTargets = new Map();
+const remoteScriptTargets = new Set();
+function remoteService() {
+  if (!remoteControl) throw new Error(remoteControlError || 'Remote control is starting. Try again.');
+  return remoteControl;
+}
 const publish = (type, data) => {
   if (window && !window.isDestroyed()) window.webContents.send('desktop:event', { type, ...data });
 };
@@ -49,15 +64,15 @@ function save() {
   fs.writeFileSync(storage + '.tmp', JSON.stringify(state), { mode: 0o600 });
   fs.renameSync(storage + '.tmp', storage);
 }
-function modelSettings(serverId) {
-  const item = serverId ? server(serverId) : undefined;
-  const profile = item ? (item.local ? state.local.servers[item.id].profile : account().profiles[item.id]) : undefined;
+function modelSettings(serverId, scopeOwner = owner) {
+  const item = serverId ? server(serverId, scopeOwner) : undefined;
+  const profile = item ? (item.local ? state.local.servers[item.id].profile : account(scopeOwner).profiles[item.id]) : undefined;
   return { baseUrl: state.modelBaseUrl ?? '', defaultModelId: state.defaultModelId ?? '',
     systemPrompt: state.systemPrompt || defaultSystemPrompt, serverSystemPrompt: profile?.systemPrompt ?? '' };
 }
-function account() {
-  if (!owner) throw new Error('Connect transformable.app to load your servers.');
-  return state.accounts[owner] ??= { profiles: {}, runs: [] };
+function account(scopeOwner = owner) {
+  if (!scopeOwner) throw new Error('Connect transformable.app to load your servers.');
+  return state.accounts[scopeOwner] ??= { profiles: {}, runs: [] };
 }
 const isLocalId = id => String(id).startsWith('local:');
 function localInventory() {
@@ -66,16 +81,55 @@ function localInventory() {
     profiles: Object.fromEntries(Object.entries(state.local.servers).map(([id, { profile }]) => [id, publicProfile(profile)]))
   };
 }
+const fleetKey = (id, scopeOwner) => isLocalId(id) ? String(id) : JSON.stringify([scopeOwner, String(id)]);
+function fleetInventory() {
+  const groups = new Map(Object.values(state.serverBackups || {}).map(backup => [backup.owner, backup]));
+  if (owner) groups.set(owner, { owner, companyName: state.serverBackups?.[owner]?.companyName, servers: [...inventory.values()] });
+  if (token) groups.set(signedInOwner, { owner: signedInOwner, companyName, servers: [...signedInInventory.values()] });
+  const result = { servers: [], profiles: {} };
+  const add = (item, scopeOwner, group, profile) => {
+    const key = fleetKey(item.id, scopeOwner);
+    result.servers.push({ ...item, id: key, serverId: item.id, owner: scopeOwner, group });
+    if (profile) result.profiles[key] = publicProfile(profile);
+  };
+  for (const { item, profile } of Object.values(state.local.servers || {})) add(item, '', 'Local', profile);
+  for (const backup of groups.values()) {
+    for (const item of backup.servers) add(item, backup.owner, backupTitle(backup), state.accounts[backup.owner]?.profiles[item.id]);
+  }
+  return result;
+}
+function remoteCatalog() {
+  const fleet = fleetInventory();
+  const servers = fleet.servers.map(item => {
+    let configured = true;
+    try { connection(item.serverId, item.owner); } catch { configured = false; }
+    return { key: item.id, serverId: item.serverId, owner: item.owner || '', title: item.title,
+      group: item.group, configured };
+  });
+  const scopes = new Map(servers.map(item => [item.owner, item.group]));
+  const available = [];
+  for (const [scopeOwner, group] of scopes) {
+    for (const script of scripts(Boolean(scopeOwner), scopeOwner)) {
+      if (script.kind !== 'saved' && script.id !== updateScripts.preflight.id && script.id !== updateScripts.upgrade.id) continue;
+      available.push({ key: JSON.stringify([scopeOwner, script.id]), id: script.id,
+        owner: scopeOwner, group, name: script.name, source: script.source, version: scriptVersion(script) });
+    }
+  }
+  return { servers, scripts: available };
+}
 function runHistory() {
-  const history = new Map(state.local.runs.map(run => [run.id, run]));
-  for (const run of owner ? account().runs : []) {
-    const local = history.get(run.id);
-    history.set(run.id, local ? { ...run, rows: [...local.rows, ...run.rows] } : run);
+  const history = new Map();
+  for (const [scopeOwner, scope] of [['', state.local], ...Object.entries(state.accounts || {})]) {
+    for (const run of scope.runs || []) {
+      const rows = run.rows.map(row => ({ ...row, owner: scopeOwner, key: fleetKey(row.id, scopeOwner) }));
+      const previous = history.get(run.id);
+      history.set(run.id, { ...run, rows: [...(previous?.rows || []), ...rows] });
+    }
   }
   return [...history.values()].sort((a, b) => b.started - a.started);
 }
-function scripts(includeAccount = Boolean(owner)) {
-  return library(state.scripts, includeAccount ? account().scripts : undefined);
+function scripts(includeAccount = Boolean(owner), scopeOwner = owner) {
+  return library(state.scripts, includeAccount ? account(scopeOwner).scripts : undefined, state.deletedScripts);
 }
 function scriptList() {
   return scripts().map(script => {
@@ -101,13 +155,13 @@ function writeScript(script, scope) {
   }
   publish('scripts', { scripts: scriptList() });
 }
-function findScript(id, includeAccount) {
-  const script = scripts(includeAccount).find(item => item.id === id);
+function findScript(id, includeAccount, scopeOwner = owner) {
+  const script = scripts(includeAccount, scopeOwner).find(item => item.id === id);
   if (!script) throw new Error('Script is no longer available.');
   return script;
 }
-function editScript(current, name, source, includeAccount) {
-  if (findScript(current.id, includeAccount) !== current) {
+function editScript(current, name, source, includeAccount, scopeOwner = owner) {
+  if (findScript(current.id, includeAccount, scopeOwner) !== current) {
     throw new Error('The script changed during review. Open the latest version and try again.');
   }
   const next = suggestedScript(name, source);
@@ -115,7 +169,7 @@ function editScript(current, name, source, includeAccount) {
     retainScript(next, state);
     return next;
   }
-  const scope = includeAccount && Object.hasOwn(account().scripts || {}, current.id) ? account() : state;
+  const scope = includeAccount && Object.hasOwn(account(scopeOwner).scripts || {}, current.id) ? account(scopeOwner) : state;
   // A library entry can exist in both scopes, so preserve its account ownership.
   const updated = { ...next, id: current.id, revision: randomUUID() };
   writeScript(updated, scope);
@@ -208,9 +262,11 @@ async function restoreRememberedLogin() {
       api('/api/user', null, saved.token, saved.origin).catch(() => null)
     ]);
     state.apiOrigin = saved.origin;
-    replaceInventory(next, saved.owner);
-    token = saved.token;
     companyName = typeof profile?.company_name === 'string' ? profile.company_name.trim() : '';
+    signedInOwner = saved.owner;
+    signedInInventory = next;
+    token = saved.token;
+    replaceInventory(next, saved.owner, companyName, !owner || owner === saved.owner);
   } catch (error) {
     if (error.status === 401) {
       try { forgetLogin(); } catch {}
@@ -237,17 +293,28 @@ async function fetchInventory(bearer, origin) {
 function accountInventory() {
   const profiles = owner ? Object.fromEntries(Object.entries(account().profiles)
     .map(([id, profile]) => [id, publicProfile(profile)])) : {};
-  return { owner, servers: [...inventory.values()], profiles };
+  return { owner, servers: [...inventory.values()], profiles, backups: backupList(state),
+    fleet: fleetInventory(),
+    companyName: (owner === signedInOwner ? companyName : '') || state.serverBackups?.[owner]?.companyName || '',
+    connectedAccount: token ? { owner: signedInOwner, companyName, servers: [...signedInInventory.values()] } : null };
 }
-function replaceInventory(next, nextOwner) {
-  const invalidated = new Set([...inventory.values()].filter(item => {
+function replaceInventory(next, nextOwner, nextCompanyName, activate = true) {
+  const invalidated = new Set(activate ? [...inventory.values()].filter(item => {
     const updated = next.get(item.id);
     return owner !== nextOwner || !updated || updated.ip_address !== item.ip_address;
-  }).map(item => item.id));
+  }).map(item => item.id) : []);
   closeServerSessions(id => invalidated.has(id));
-  owner = nextOwner;
-  inventory = next;
-  state.serverBackup = { owner, servers: [...inventory.values()] };
+  if (activate) {
+    owner = nextOwner;
+    inventory = next;
+    state.activeBackupOwner = owner;
+  }
+  migrateBackups(state);
+  const previous = state.serverBackups[nextOwner];
+  state.serverBackups = { ...state.serverBackups, [nextOwner]: {
+    owner: nextOwner, companyName: nextCompanyName || (nextOwner === signedInOwner ? companyName : '') || previous?.companyName || '',
+    servers: [...next.values()]
+  } };
   let backupSaved = true;
   try { save(); }
   catch (error) {
@@ -256,24 +323,58 @@ function replaceInventory(next, nextOwner) {
   }
   return { ...accountInventory(), invalidated: [...invalidated], backupSaved };
 }
+function requireBackupIdle() {
+  if (pendingRequests > 1 || activeBatch || loginPending || inventoryRefresh || remoteControl?.hasActiveRuns()) {
+    throw new Error('Wait for active operations to finish before changing account backups.');
+  }
+}
+function backupResult(invalidated = []) {
+  return { account: { ...accountInventory(), invalidated }, runs: runHistory(), scripts: scriptList(),
+    signedIn: Boolean(token), companyName };
+}
 function refreshInventory() {
   if (!token) throw new Error('Sign in to Transformable to refresh the server list.');
   inventoryRefresh ??= fetchInventory(token, state.apiOrigin ?? defaultOrigin).then(next => {
-    publish('accountInventory', replaceInventory(next, owner));
+    signedInInventory = next;
+    const result = replaceInventory(next, signedInOwner, companyName, owner === signedInOwner);
+    publish('accountInventory', result);
+    return result;
   }).finally(() => { inventoryRefresh = undefined; });
   return inventoryRefresh;
 }
-function server(id) {
-  const value = isLocalId(id) ? state.local.servers[id]?.item : inventory.get(String(id));
+function server(id, scopeOwner = owner) {
+  const value = isLocalId(id) ? state.local.servers[id]?.item
+    : scopeOwner === owner ? inventory.get(String(id))
+    : token && scopeOwner === signedInOwner ? signedInInventory.get(String(id))
+    : state.serverBackups?.[scopeOwner]?.servers.find(item => item.id === String(id));
   if (!value) throw new Error('Server is unavailable.');
   return value;
 }
-function connection(id) {
-  const item = server(id);
-  const profile = item.local ? state.local.servers[item.id].profile : account().profiles[item.id];
+function connection(id, scopeOwner = owner) {
+  const item = server(id, scopeOwner);
+  const profile = item.local ? state.local.servers[item.id].profile : account(scopeOwner).profiles[item.id];
   profileArgs(profile);
   if (profile.inventoryAddress !== item.ip_address) throw new Error('Inventory address changed. Review the SSH profile.');
-  return { item, profile };
+  return { item, profile, owner: item.local ? '' : scopeOwner };
+}
+function selectedConnections(ids, refs) {
+  const selected = new Map();
+  for (const ref of refs ?? ids.map(id => ({ id: String(id), owner }))) {
+    if (!ref || typeof ref.id !== 'string' || (!isLocalId(ref.id) && (typeof ref.owner !== 'string' || !ref.owner))) {
+      throw new Error('Select a server and its account.');
+    }
+    const key = fleetKey(ref.id, ref.owner);
+    if (!selected.has(key)) selected.set(key, connection(ref.id, ref.owner));
+  }
+  return [...selected.values()];
+}
+function terminalConnection({ id, terminalId }) {
+  if (!terminalId) return connection(id);
+  const session = terminals.get(terminalId);
+  if (!session) throw new Error('SSH terminal is no longer open.');
+  const target = connection(session.serverId, session.owner);
+  if (!sameConnection(session.profile, target.profile)) throw new Error('The SSH profile changed. Reopen the terminal.');
+  return { ...target, runId: session.runId };
 }
 function logScope(item) {
   return { id: item.id, owner: item.local ? '' : owner };
@@ -282,43 +383,97 @@ function stopProcessMonitor() {
   processMonitor?.stop();
   processMonitor = undefined;
 }
-function closeServerSessions(matches) {
-  logRecorder?.stopMatching(scope => matches(scope.id));
-  if (processMonitor && matches(processMonitor.serverId)) stopProcessMonitor();
-  for (const [terminalId, { terminal, serverId }] of terminals) {
-    if (matches(serverId)) {
+function startRemoteProcessMonitor(target, emit) {
+  const selected = connection(target.serverId, target.owner);
+  return {
+    stop: startProcessMonitor(selected.profile, emit),
+    validate() {
+      if (!sameConnection(selected.profile, connection(target.serverId, target.owner).profile)) {
+        throw new Error('The SSH profile changed. Reconnect the process monitor.');
+      }
+    }
+  };
+}
+function closeServerSessions(matches, scopeOwner) {
+  const inScope = sessionOwner => scopeOwner === undefined || sessionOwner === scopeOwner;
+  logRecorder?.stopMatching(scope => matches(scope.id) && inScope(scope.owner));
+  if (processMonitor && matches(processMonitor.serverId) && inScope(processMonitor.owner)) stopProcessMonitor();
+  for (const [terminalId, { terminal, serverId, owner: sessionOwner }] of terminals) {
+    if (matches(serverId) && inScope(sessionOwner)) {
       terminal.kill();
       terminals.delete(terminalId);
     }
   }
-  for (const [terminalId, { serverId }] of pendingTerminalOutput) {
-    if (matches(serverId)) pendingTerminalOutput.delete(terminalId);
+  for (const [terminalId, { serverId, owner: sessionOwner }] of pendingTerminalOutput) {
+    if (matches(serverId) && inScope(sessionOwner)) pendingTerminalOutput.delete(terminalId);
   }
 }
 function targetName({ item, profile }) {
   return item.title + ' (' + (profile.user ? profile.user + '@' : '') + profile.host +
     (profile.port ? ', port ' + profile.port : '') + ')';
 }
-async function runSavedScript(script, { item, profile }, includeAccount, signal, { chatId, run, preflight } = {}) {
+function fleetTargetName(target) {
+  const backup = state.serverBackups?.[target.owner];
+  const company = token && target.owner === signedInOwner ? companyName : backup && backupTitle(backup);
+  return (company ? company + ' · ' : '') + targetName(target);
+}
+async function runSavedScript(script, { item, profile, owner: targetOwner = owner }, includeAccount, signal, { chatId, run, preflight, scriptOwner = owner } = {}) {
+  const key = fleetKey(item.id, targetOwner);
+  if (!run?.remote && (remoteScriptTargets.has(key) || remoteControl?.ownsRunningTarget(key))) throw new Error('A mobile script is already running on this server.');
+  if (run?.remote && (activeBatch || runningScriptTargets.has(key) || [...terminals.values()].some(session =>
+    session.scriptRunning && sameConnection(session.profile, profile)))) throw new Error('This server already has an active desktop script or batch.');
+  runningScriptTargets.set(key, (runningScriptTargets.get(key) || 0) + 1);
+  if (run?.remote) remoteScriptTargets.add(key);
+  try {
+    return await executeSavedScript(script, { item, profile, owner: targetOwner }, includeAccount, signal,
+      { chatId, run, preflight, scriptOwner });
+  } finally {
+    if (run?.remote) remoteScriptTargets.delete(key);
+    const remaining = runningScriptTargets.get(key) - 1;
+    if (remaining) runningScriptTargets.set(key, remaining);
+    else runningScriptTargets.delete(key);
+  }
+}
+async function executeSavedScript(script, { item, profile, owner: targetOwner = owner }, includeAccount, signal, { chatId, run, preflight, scriptOwner = owner } = {}) {
   function validate() {
     signal.throwIfAborted();
-    if (findScript(script.id, includeAccount) !== script) throw new Error('The script changed. Review the run again.');
-    if (connection(item.id).profile !== profile) throw new Error('SSH profile changed. Review the run again.');
+    run?.authorize?.();
+    if (findScript(script.id, includeAccount, scriptOwner) !== script) throw new Error('The script changed. Review the run again.');
+    if (connection(item.id, targetOwner).profile !== profile) throw new Error('SSH profile changed. Review the run again.');
   }
   validate();
-  if (preflight?.mode === 'optional') {
+  const plan = scriptPreflight(script);
+  if (plan?.mode === 'required') preflight = plan;
+  if (preflight?.mode === 'optional' || preflight?.probe) {
     run?.onProgress({ status: 'Running preflight' });
     const failure = await checkScriptPreflight(preflight, script, profile, signal);
     if (failure) return { status: 'Blocked by preflight', output: failure };
     validate();
   }
+  if (script.id === updateScripts.upgrade.id) {
+    let terminalId, output = '';
+    try {
+      const status = await updates.execute((source, onOutput) => {
+        const terminal = startRunTerminal(item, source, script.name, { chatId, ...run, owner: targetOwner,
+          allowSavedSudo: Boolean(run?.remote), onOutput(data) { onOutput(data); run?.onOutput?.(data); } });
+        terminalId = terminal.terminalId;
+        return terminal.completion;
+      }, ({ phase, log }) => {
+        if (phase) run?.onProgress({ status: phase });
+        if (log) output = (output + log).slice(-60000);
+      });
+      return { status, output };
+    } finally {
+      if (run?.remote && terminalId) actions.terminalClose({ terminalId });
+    }
+  }
   if (script.id === rebootScript.id) {
     run?.onProgress({ status: 'Running' });
     const result = await reboot(profile, script.source, signal, run?.onProgress);
-    if (result.status === 'Reboot verified' || result.status === 'Rebooted with failed service checks') {
+    if (!run?.remote && (result.status === 'Reboot verified' || result.status === 'Rebooted with failed service checks')) {
       try {
         validate();
-        publishRunTerminal(item, script.name, { chatId, ...run }, startTerminal(item.id));
+        publishRunTerminal(item, script.name, { chatId, ...run, owner: targetOwner }, startTerminal(item.id, { owner: targetOwner, runId: run?.runId }));
       } catch (error) {
         result.output += '\nCould not open the SSH terminal: ' + error.message;
       }
@@ -326,16 +481,18 @@ async function runSavedScript(script, { item, profile }, includeAccount, signal,
     return result;
   }
   run?.onProgress({ status: 'Running in terminal' });
-  const { completion } = startRunTerminal(item, script.source, script.name, { chatId, ...run });
+  const { completion, terminalId } = startRunTerminal(item, script.source, script.name, { chatId, ...run, owner: targetOwner, allowSavedSudo: Boolean(run?.remote) });
   if (!run) return { status: 'Opened SSH terminal', output: '' };
   const result = await completion;
+  // Mobile script permission does not grant a persistent interactive shell.
+  if (run.remote) actions.terminalClose({ terminalId });
   const status = result.signal ? 'Stopped' : result.disconnected ? 'Outcome unknown' : 'Exit ' + result.exitCode;
   return { status, output: result.disconnected ? 'SSH disconnected before reporting the script exit status.' : '' };
 }
 async function reviewServerAction(target, message, source, signal, options = { plainText: true }) {
   const accepted = await reviewScript(message + ' on ' + targetName(target) + '?', source, signal, options);
   signal.throwIfAborted();
-  if (accepted && connection(target.item.id).profile !== target.profile) {
+  if (accepted && connection(target.item.id, target.owner).profile !== target.profile) {
     throw new Error('SSH profile changed. Review a new proposal.');
   }
   return accepted;
@@ -352,7 +509,7 @@ async function readLogWithSudoFallback(target, file) {
   try { return await readLog(target.profile, file, { elevated: true, signal: AbortSignal.timeout(20000) }); }
   catch (error) {
     if (error.code !== 'SFTP_SUDO_AUTH_REQUIRED') throw error;
-    if (connection(target.item.id).profile !== target.profile) throw new Error('SSH profile changed. Review a new proposal.');
+    if (connection(target.item.id, target.owner).profile !== target.profile) throw new Error('SSH profile changed. Review a new proposal.');
     return readLogWithPassword(target.profile, file, savedSudoPassword(target.profile));
   }
 }
@@ -376,34 +533,34 @@ function reviewScript(message, source, signal, options = {}) {
     publish('scriptReview', { id, message, source, ...options });
   });
 }
-async function batch(ids, concurrency, parallel) {
+async function batch(ids, parallel, refs) {
   if (activeBatch) throw new Error('A batch is already active.');
+  if (remoteScriptTargets.size || remoteControl?.hasActiveRuns()) throw new Error('Wait for active mobile scripts to finish before starting a batch.');
   const batch = { stopped: false };
   activeBatch = batch;
   try {
-    const selected = [...new Set(ids.map(String))];
-    if (token && selected.some(id => !isLocalId(id))) await refreshInventory();
+    if (token && (refs ? refs.some(ref => !isLocalId(ref.id) && ref.owner === signedInOwner)
+      : owner === signedInOwner && ids.some(id => !isLocalId(id)))) await refreshInventory();
     const seen = new Set();
-    const targets = selected.map(id => {
-      const { item, profile } = connection(id);
+    const targets = selectedConnections(ids, refs);
+    for (const { profile } of targets) {
       const key = [profile.host.toLowerCase(), profile.port || 22].join(':');
       if (seen.has(key)) throw new Error('Two selected servers share an SSH target.');
       seen.add(key);
-      return { item, profile };
-    });
+    }
     if (!targets.length) throw new Error('Select at least one server.');
-    const cap = Math.max(1, Math.min(8, Math.trunc(Number(concurrency) || 3)));
-    const run = { id: randomUUID(), started: Date.now(), rows: targets.map(({item}) => ({
-      id: item.id, title: item.title, phase: 'Preflight', log: ''
+    const run = { id: randomUUID(), started: Date.now(), rows: targets.map(({item, profile, owner: scopeOwner = owner}) => ({
+      id: item.id, owner: item.local || isLocalId(item.id) ? '' : scopeOwner,
+      title: refs ? fleetTargetName({ item, profile, owner: scopeOwner }) : item.title,
+      phase: 'Preflight', log: ''
     })) };
     function record(runs, rows) {
       runs.unshift({ ...run, rows });
       runs.splice(30);
     }
-    const localRows = run.rows.filter(row => isLocalId(row.id));
-    const accountRows = run.rows.filter(row => !isLocalId(row.id));
-    if (localRows.length) record(state.local.runs, localRows);
-    if (accountRows.length) record(account().runs, accountRows);
+    for (const scopeOwner of new Set(run.rows.map(row => row.owner))) {
+      record(scopeOwner ? account(scopeOwner).runs : state.local.runs, run.rows.filter(row => row.owner === scopeOwner));
+    }
     const emit = () => { save(); publish('runs', { runs: runHistory() }); };
     emit();
     const eligible = [];
@@ -422,10 +579,10 @@ async function batch(ids, concurrency, parallel) {
     }
     if (!eligible.length) return;
     const sessionDetail = eligible.length === 1 ? '' : parallel
-      ? 'Up to ' + cap + ' concurrent sessions. '
-      : 'One canary, then up to ' + cap + ' concurrent sessions. ';
+      ? 'Run all ' + eligible.length + ' selected servers concurrently. '
+      : 'Run one canary, then the remaining selected servers concurrently. ';
     const accepted = !batch.stopped && await reviewScript('Run Ubuntu upgrades?', updateScripts.upgrade.source, undefined, {
-      targets: eligible.map(i => run.rows[i].title), terminalOnly: true,
+      targets: eligible.map(i => refs ? fleetTargetName(targets[i]) : targetName(targets[i])), terminalOnly: true,
       detail: sessionDetail +
         'Refresh package indexes, then simulate and install a regular upgrade followed by a full upgrade. The full upgrade can remove packages. Answer sudo prompts in the run terminals.',
     });
@@ -440,8 +597,11 @@ async function batch(ids, concurrency, parallel) {
       emit();
       try {
         row.phase = await updates.execute((source, onOutput) => {
+          if (connection(targets[index].item.id, targets[index].owner).profile !== targets[index].profile) {
+            throw new Error('SSH profile changed. Review the run again.');
+          }
           const { completion } = startRunTerminal(targets[index].item, source, updateScripts.upgrade.name,
-            { runId: run.id, onOutput });
+            { runId: run.id, onOutput, owner: targets[index].owner });
           return completion;
         }, ({ phase, log }) => {
           if (phase) row.phase = phase;
@@ -455,7 +615,7 @@ async function batch(ids, concurrency, parallel) {
     if (accepted && !batch.stopped) {
       const canary = parallel ? null : await install(eligible.shift());
       if (parallel || canary === 'Succeeded' || canary === 'Reboot required') {
-        await Promise.all(Array.from({length: cap}, async () => {
+        await Promise.all(Array.from({length: eligible.length}, async () => {
           while (!batch.stopped && eligible.length) {
             const result = await install(eligible.shift());
             if (result !== 'Succeeded' && result !== 'Reboot required') batch.stopped = true;
@@ -469,13 +629,16 @@ async function batch(ids, concurrency, parallel) {
   } finally { activeBatch = undefined; }
 }
 
-function publishRunTerminal(item, name, { chatId, runId }, { terminalId }) {
-  publish('scriptTerminal', { terminalId, serverId: item.id, title: item.title, chatId, runId, name });
+function publishRunTerminal(item, name, { chatId, runId, owner: scopeOwner = owner, remote }, { terminalId }) {
+  const backup = state.serverBackups?.[scopeOwner];
+  const company = token && scopeOwner === signedInOwner ? companyName : backup && backupTitle(backup);
+  publish('scriptTerminal', { terminalId, serverId: item.id, owner: item.local ? '' : scopeOwner, remote,
+    title: runId && company ? company + ' · ' + item.title : item.title, chatId, runId, name });
 }
 
-function startRunTerminal(item, source, name, { chatId, runId, onOutput }) {
-  const session = startTerminal(item.id, { source, name, onOutput });
-  publishRunTerminal(item, name, { chatId, runId }, session);
+function startRunTerminal(item, source, name, { chatId, runId, onOutput, owner: scopeOwner = owner, allowSavedSudo, remote, terminalId }) {
+  const session = startTerminal(item.id, { source, name, onOutput, owner: scopeOwner, runId, allowSavedSudo, terminalId });
+  publishRunTerminal(item, name, { chatId, runId, owner: scopeOwner, remote }, session);
   return session;
 }
 
@@ -483,10 +646,21 @@ function setSudoPrompt(terminalId, session, prompt) {
   if (session.sudoPrompt === prompt) return;
   session.sudoPrompt = prompt;
   publish('terminalSudoPrompt', { terminalId, prompt });
+  remoteControl?.terminalPrompt(terminalId, { prompt, hasSudoPassword: Boolean(session.profile.encryptedSudoPassword) });
+  if (prompt && session.allowSavedSudo && session.profile.encryptedSudoPassword && session.sudoAttempts < 3) {
+    try {
+      const { profile } = connection(session.serverId, session.owner);
+      if (!sameConnection(session.profile, profile)) return;
+      const password = savedSudoPassword(profile);
+      session.sudoAttempts++;
+      session.sudoPrompt = null;
+      publish('terminalSudoPrompt', { terminalId, prompt: null });
+      session.terminal.write(password + '\r');
+    } catch { /* The desktop operator can still answer the sudo prompt. */ }
+  }
 }
 
-function startTerminal(id, { source, name, onOutput } = {}) {
-  const terminalId = randomUUID();
+function startTerminal(id, { source, name, onOutput, owner: scopeOwner = owner, runId, allowSavedSudo = false, terminalId = randomUUID() } = {}) {
   const markerName = 'transformable-' + randomUUID() + ':';
   const marker = '\x1b]' + markerName;
   const hasScript = source !== undefined;
@@ -516,7 +690,7 @@ function startTerminal(id, { source, name, onOutput } = {}) {
   let terminal, profile;
   log('requested');
   try {
-    ({ profile } = connection(id));
+    ({ profile } = connection(id, scopeOwner));
     stage = 'load-pty';
     const pty = require('node-pty');
     stage = 'spawn-ssh';
@@ -531,10 +705,12 @@ function startTerminal(id, { source, name, onOutput } = {}) {
     throw error;
   }
   log('spawned', { pid: terminal.pid });
-  const session = { terminal, serverId: id, profile, sudoPrompt: null };
+  const session = { terminal, serverId: id, owner: isLocalId(id) ? '' : scopeOwner, runId, profile,
+    sudoPrompt: null, allowSavedSudo, sudoAttempts: 0, scriptRunning: hasScript };
   terminals.set(terminalId, session);
-  pendingTerminalOutput.set(terminalId, { serverId: id, data: '' });
+  pendingTerminalOutput.set(terminalId, { serverId: id, owner: session.owner, data: '' });
   function output(data) {
+    remoteControl?.terminalData(terminalId, data);
     const buffer = pendingTerminalOutput.get(terminalId);
     if (buffer) {
       buffer.data = (buffer.data + data).slice(-65536);
@@ -569,6 +745,7 @@ function startTerminal(id, { source, name, onOutput } = {}) {
         const message = end < 0 ? '' : pending.slice(marker.length, end);
         if (scriptRunning && /^\d{3}$/.test(message)) {
           scriptRunning = false;
+          session.scriptRunning = false;
           resolve({ exitCode: Number(message) });
           pending = pending.slice(end + 1);
         } else if (message === 'sudo') {
@@ -587,13 +764,179 @@ function startTerminal(id, { source, name, onOutput } = {}) {
       terminals.delete(terminalId);
       terminalOutput(pending);
       output('\r\nSSH exited (' + exitCode + ')\r\n');
+      remoteControl?.terminalExit(terminalId, { exitCode, signal });
       resolve({ exitCode, signal, disconnected: true });
     });
   });
   return { terminalId, completion };
 }
 
+function desktopChat(payload, context = {}) {
+  return chat(payload, context.publish || publish, async (proposal, signal) => {
+    let reviewStarted = false;
+    const reviewLibrary = async (...args) => {
+      context.authorize?.(proposal);
+      context.reviewing?.();
+      reviewStarted = true;
+      const accepted = await reviewScript(...args);
+      signal.throwIfAborted();
+      context.authorize?.(proposal);
+      return accepted;
+    };
+    try {
+      context.authorize?.(proposal);
+      const scopeOwner = payload.owner ?? owner;
+      const includeAccount = Boolean(payload.serverId && !isLocalId(payload.serverId) && scopeOwner);
+      if (proposal.action === 'readScript' || proposal.action === 'editScript') {
+        if (payload.serverId) server(payload.serverId, scopeOwner);
+        const current = findScript(proposal.id, includeAccount, scopeOwner);
+        if (proposal.action === 'readScript') {
+          const accepted = await reviewLibrary('Read ' + current.name + ' and share it with the local model?', current.source, signal);
+          signal.throwIfAborted();
+          return accepted
+            ? { heading: current.name, output: current.source, language: 'bash' }
+            : 'Script read denied.';
+        }
+        const name = current.kind === 'update' ? current.name.replace(/\.sh$/, '-custom.sh') : current.name;
+        const next = suggestedScript(name, proposal.source);
+        const accepted = await reviewLibrary('Save changes to ' + next.name + '?', next.source, signal,
+          { previousSource: current.source, approvalLabel: current.kind === 'update' ? 'Save edited copy' : 'Approve changes' });
+        signal.throwIfAborted();
+        if (!accepted) return 'Script update denied.';
+        const updated = editScript(current, next.name, next.source, includeAccount, scopeOwner);
+        return 'Saved ' + updated.name + '.\nScript ID: ' + updated.id;
+      }
+      if (proposal.action === 'addScript') {
+        if (payload.serverId) server(payload.serverId, scopeOwner);
+        const scope = includeAccount ? account(scopeOwner) : state;
+        const script = suggestedScript(proposal.name, proposal.source);
+        if (scope.scripts?.[script.id]) return script.name + ' is already saved.\nScript ID: ' + script.id;
+        const accepted = await reviewLibrary('Save ' + script.name + ' to Scripts?', script.source, signal);
+        signal.throwIfAborted();
+        if (!accepted) return 'Script save denied.';
+        retainScript(script, scope);
+        return 'Saved ' + script.name + ' to Scripts.\nScript ID: ' + script.id;
+      }
+      const connectionTarget = connection(payload.serverId, scopeOwner);
+      const { item, profile } = connectionTarget;
+      const target = targetName(connectionTarget);
+      const review = async (message, details, options) => {
+        context.authorize?.(proposal);
+        reviewStarted = true;
+        let accepted;
+        if (context.remote && context.reviewAction) {
+          accepted = await context.reviewAction(proposal, { title: message, source: details, target }, signal);
+          if (accepted && connection(connectionTarget.item.id, connectionTarget.owner).profile !== profile) throw new Error('SSH profile changed. Review a new proposal.');
+          if (accepted && options?.preflight?.selectable) accepted = { preflightEnabled: options.preflight.enabled };
+        } else {
+          context.reviewing?.();
+          accepted = await reviewServerAction(connectionTarget, message, details, signal, options);
+        }
+        signal.throwIfAborted();
+        context.authorize?.(proposal);
+        return accepted;
+      };
+      if (proposal.action === 'runScript') {
+        const script = scripts(includeAccount, scopeOwner).find(script =>
+          (script.kind === 'saved' || script.id === updateScripts.upgrade.id) && script.id === proposal.id);
+        if (!script) throw new Error('Choose a saved script or Ubuntu upgrade from Scripts.');
+        const plan = scriptPreflight(script);
+        const approved = await review('Run ' + script.name, script.source, { terminalOnly: script.id !== rebootScript.id,
+          preflight: plan && { mode: plan.mode, description: plan.description,
+            enabled: plan.defaultEnabled, selectable: plan.mode === 'optional' } });
+        if (!approved) return 'Script run denied.';
+        const result = await runSavedScript(script, connectionTarget, includeAccount, signal,
+          { chatId: payload.id, scriptOwner: scopeOwner,
+            run: context.remote ? { remote: true, runId: randomUUID(),
+              authorize: () => context.authorize(proposal), onProgress() {} }
+              : payload.runId ? { runId: payload.runId, onProgress() {} } : undefined,
+            preflight: plan?.mode === 'required' || approved.preflightEnabled ? plan : null });
+        return { heading: script.name + ' on ' + target + '\n' + result.status, output: result.output };
+      }
+      if (proposal.action === 'read') {
+        const source = remotePath(proposal.path);
+        if (!await review('Read a file via SFTP', source + '\nRead and share up to ' + chatFileLimitLabel +
+          ' with the local model. The file must fit within the model’s context window.')) return 'Denied by operator.';
+        const bytes = await readRemote(profile, source, signal, chatFileLimit);
+        return fileReadResult(source, bytes);
+      }
+      if (proposal.action === 'download') {
+        const source = remotePath(proposal.path);
+        const destination = await dialog.showSaveDialog(window, { title: 'Download from ' + target, defaultPath: path.basename(source) });
+        if (destination.canceled || !await review('Download a file via SFTP',
+          'From the server\n' + source + '\n\nTo this Mac\n' + destination.filePath + '\n\nThe destination may be replaced.')) return 'Denied by operator.';
+        await transferFile(profile, 'download', destination.filePath, source, { signal });
+        return 'Downloaded to the operator’s chosen location.';
+      }
+      if (proposal.action === 'create' || proposal.action === 'update') {
+        const destination = remotePath(proposal.path);
+        if (typeof proposal.content !== 'string' || proposal.content.length > 12000) throw new Error('File proposals support up to 12,000 characters of text.');
+        let previous;
+        if (proposal.action === 'update') {
+          if (!await review('Read the current file via SFTP', destination + '\nThe snapshot stays in the app.')) return 'Denied by operator.';
+          const metadata = await remoteMetadata(profile, destination, signal);
+          const contents = await readRemote(profile, destination, signal);
+          if (contents.length > 12000 || contents.includes(0)) throw new Error('File update review supports small text files.');
+          previous = { metadata, contents };
+        }
+        const preview = destination + '\n\n' + (previous ? 'Current contents:\n' + previous.contents.toString('utf8') + '\n\n' : '') + 'Proposed contents:\n' + proposal.content;
+        if (!await review(proposal.action === 'create' ? 'Create a file via SFTP' : 'Replace a file via SFTP', preview)) return 'Denied by operator.';
+        await withTemp(async temporary => {
+          await fsp.writeFile(temporary, proposal.content, { mode: 0o600 });
+          await transferFile(profile, 'upload', temporary, destination, { signal, exclusive: !previous, previous });
+        });
+        return 'Saved ' + destination;
+      }
+      if (proposal.action === 'command') {
+        const commands = { uptime: 'uptime', disk: 'df -h', memory: 'free -h', os: 'cat /etc/os-release' };
+        if (typeof proposal.command !== 'string' || !proposal.command.trim() ||
+            Buffer.byteLength(proposal.command) > 12000) {
+          throw new Error('The command must contain between 1 and 12,000 bytes of shell source.');
+        }
+        if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(proposal.command)) {
+          throw new Error('The command contains control characters that cannot be displayed in the review.');
+        }
+        if (!Object.hasOwn(commands, proposal.command)) {
+          if (!await review('Run a command', proposal.command, {
+            sourceLabel: 'Shell command', approvalLabel: 'Approve and open SSH terminal',
+            detail: 'Answer any prompts in the SSH terminal. The terminal stays open after the command exits.'
+          })) return 'Denied by operator.';
+          const terminalId = context.remote ? remoteService().registerChatTerminal(context.deviceId, context.serverKey) : undefined;
+          startRunTerminal(item, proposal.command, 'Chat command', { chatId: payload.id, owner: scopeOwner, runId: payload.runId, terminalId });
+          if (terminalId) context.associate(terminalId);
+          return 'Opened SSH terminal on ' + target + '.';
+        }
+        const command = commands[proposal.command];
+        if (!await review('Run a command', command, { sourceLabel: 'Shell command' })) return 'Denied by operator.';
+        const result = await ssh(profile, command, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]), limit: 64000 });
+        const output = result.stdout && result.stderr && !result.stdout.endsWith('\n')
+          ? result.stdout + '\n' + result.stderr : result.stdout + result.stderr;
+        return { heading: 'Exit ' + result.code, output, command };
+      }
+      throw new Error('Unsupported proposal.');
+    } catch (error) {
+      signal.throwIfAborted();
+      // Before review, only proposal validation and local lookups have run.
+      // Once review starts, failures may follow execution and must not be retried.
+      if (!reviewStarted) error.proposalNotExecuted = true;
+      throw error;
+    }
+  }, scripts(Boolean(payload.serverId && !isLocalId(payload.serverId) && (payload.owner ?? owner)), payload.owner ?? owner)
+    .filter(script => {
+      if (!context.remote) return true;
+      try { context.authorize({ action: 'runScript', id: script.id }); return true; } catch { return false; }
+    }).map(({ id, name, kind }) => ({ id, name, kind })),
+  { ...modelSettings(payload.serverId, payload.owner ?? owner), remotePolicy: context.remote
+    ? 'This is a remote conversation. Only command and runScript proposals are available, subject to device permissions and explicit action approval on the requesting device or desktop. File access, script reads, script creation, and script editing are unavailable. Never claim an action ran without an execution result.' : '' });
+}
+
 const actions = {
+  remoteStatus: () => remoteService().status(),
+  remoteConfigure: payload => remoteService().configure(payload),
+  remoteInvite: () => remoteService().invite(),
+  remotePairingDecision: payload => remoteService().decidePairing(payload),
+  remoteUpdateDevice: payload => remoteService().updateDevice(payload),
+  remoteRevoke: payload => remoteService().revoke(payload),
   initialize: async () => {
     const loginNotice = await restoreLogin;
     return {
@@ -640,10 +983,13 @@ const actions = {
       forgetLogin();
       const loginNotice = rememberMe === true ? rememberLogin(origin, nextOwner, login.access_token) : undefined;
       state.apiOrigin = origin;
-      const account = replaceInventory(next, nextOwner);
+      companyName = typeof profile?.company_name === 'string' ? profile.company_name.trim()
+        : typeof login.user.company_name === 'string' ? login.user.company_name.trim() : '';
+      signedInOwner = nextOwner;
+      signedInInventory = next;
       token = login.access_token;
+      const account = replaceInventory(next, nextOwner, companyName);
       restoreLogin = Promise.resolve();
-      companyName = typeof profile?.company_name === 'string' ? profile.company_name.trim() : '';
       return { account, companyName, apiOrigin: origin, runs: runHistory(), scripts: scriptList(), dashboardSignedIn, loginNotice };
     } finally {
       loginPending = false;
@@ -659,13 +1005,67 @@ const actions = {
       }
       forgetLogin();
       token = undefined;
+      signedInOwner = undefined;
+      signedInInventory = new Map();
       companyName = '';
       logRecorder.stopMatching(scope => Boolean(scope.owner));
     } finally {
       disconnectPending = false;
     }
+    return backupResult();
   },
   refresh: refreshInventory,
+  selectBackup: async ({ owner: nextOwner }) => {
+    await restoreLogin;
+    requireBackupIdle();
+    const backup = token && nextOwner === signedInOwner
+      ? { owner: signedInOwner, servers: [...signedInInventory.values()] }
+      : Object.hasOwn(state.serverBackups || {}, nextOwner) && state.serverBackups[nextOwner];
+    if (!backup) throw new Error('Account backup is unavailable.');
+    if (owner === nextOwner) return backupResult();
+    const previous = state.activeBackupOwner;
+    state.activeBackupOwner = nextOwner;
+    try { save(); }
+    catch (error) { state.activeBackupOwner = previous; throw error; }
+    const invalidated = [...inventory.keys()];
+    closeServerSessions(id => !isLocalId(id));
+    owner = nextOwner;
+    inventory = new Map(backup.servers.map(item => [item.id, item]));
+    return backupResult(invalidated);
+  },
+  deleteBackup: async ({ owner: backupOwner }) => {
+    await restoreLogin;
+    requireBackupIdle();
+    const backup = Object.hasOwn(state.serverBackups || {}, backupOwner) && state.serverBackups[backupOwner];
+    if (!backup) throw new Error('Account backup is unavailable.');
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'question', title: 'Delete account backup', message: `Delete the ${backupTitle(backup)} backup?`,
+      detail: 'This removes the saved server list from this device. SSH profiles, chats, and remote servers are kept. ' +
+        (signedInOwner === backupOwner && token ? 'Signing in again or refreshing servers will create a new backup.'
+          : owner === backupOwner ? 'Its open SSH sessions will close.' : ''),
+      buttons: ['Cancel', 'Delete backup'], defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (response !== 1) return { canceled: true };
+    requireBackupIdle();
+    if (state.serverBackups[backupOwner] !== backup) throw new Error('The backup changed. Review it again.');
+    const previousActive = state.activeBackupOwner;
+    delete state.serverBackups[backupOwner];
+    if (state.activeBackupOwner === backupOwner) delete state.activeBackupOwner;
+    try { save(); }
+    catch (error) {
+      state.serverBackups[backupOwner] = backup;
+      state.activeBackupOwner = previousActive;
+      throw error;
+    }
+    const clearSelection = owner === backupOwner && !(token && signedInOwner === backupOwner);
+    const invalidated = clearSelection ? [...inventory.keys()] : [];
+    if (clearSelection) {
+      closeServerSessions(id => !isLocalId(id));
+      owner = undefined;
+      inventory = new Map();
+    }
+    return backupResult(invalidated);
+  },
   exportCredentials: async ({ password }) => {
     if (credentialTransferPending) throw new Error('Wait for the credential transfer to finish.');
     transferPassword(password);
@@ -803,6 +1203,30 @@ const actions = {
     if (connectionChanged) closeServerSessions(serverId => serverId === id);
     return { id, local: localInventory() };
   },
+  removeBackupServer: ({ id, owner: backupOwner }) => {
+    requireBackupIdle();
+    if (!backupOwner || backupOwner !== owner || isLocalId(id)) throw new Error('The selected account changed. Open the server settings again.');
+    const item = server(id, backupOwner);
+    const backup = state.serverBackups?.[backupOwner];
+    const previousChats = state.chats;
+    state.serverBackups[backupOwner] = {
+      ...(backup || { owner: backupOwner, companyName }),
+      servers: [...inventory.values()].filter(server => server.id !== item.id)
+    };
+    state.chats = state.chats.map(chat => chat.owner === backupOwner && chat.project === item.id
+      ? { ...chat, project: '', owner: '' } : chat);
+    try { save(); }
+    catch (error) {
+      if (backup) state.serverBackups[backupOwner] = backup;
+      else delete state.serverBackups[backupOwner];
+      state.chats = previousChats;
+      throw error;
+    }
+    inventory.delete(item.id);
+    if (token && signedInOwner === backupOwner) signedInInventory.delete(item.id);
+    closeServerSessions(serverId => serverId === item.id, backupOwner);
+    return { ...backupResult(), chats: state.chats };
+  },
   removeLocalServer: ({ id }) => {
     if (pendingRequests > 1) throw new Error('Wait for active operations to finish before removing this server.');
     const servers = state.local.servers;
@@ -818,13 +1242,39 @@ const actions = {
     const entries = await fsp.readdir(directory, { withFileTypes: true });
     return { directory, entries: await Promise.all(entries.map(async entry => {
       const stat = await fsp.lstat(path.join(directory, entry.name)).catch(() => null);
-      return { name: entry.name, kind: entry.isDirectory() ? 'd' : entry.isSymbolicLink() ? 'l' : '-', size: stat?.size, modified: stat?.mtime.toISOString() };
+      return { name: entry.name, kind: entry.isDirectory() ? 'd' : entry.isSymbolicLink() ? 'l' : entry.isFile() ? '-' : '?', size: stat?.size, modified: stat?.mtime.toISOString() };
     })) };
   },
   remoteList: async ({ id, directory }) => {
     const target = connection(id);
     directory = directory === '.' ? directory : remotePath(directory);
     return remoteList(target.profile, directory, AbortSignal.timeout(20000));
+  },
+  createFolder: async ({ id, side, directory, name }) => {
+    if (!['local', 'remote'].includes(side)) throw new Error('Invalid file pane.');
+    const destination = childFolder(directory, name, side === 'remote');
+    if (side === 'local') await createLocalFolder(directory, name);
+    else {
+      const target = connection(id);
+      if (!await reviewServerAction(target, 'Create a folder via SFTP', destination, AbortSignal.timeout(180000))) return false;
+      await createRemoteFolder(target.profile, directory, name, AbortSignal.timeout(30000));
+    }
+    return true;
+  },
+  deleteFolder: async ({ id, side, directory }) => {
+    if (!['local', 'remote'].includes(side)) throw new Error('Invalid file pane.');
+    directory = folderPath(directory, side === 'remote');
+    const details = directory + '\n\nPermanently delete this folder and all files and subfolders inside it. This cannot be undone.';
+    const options = { plainText: true, approvalLabel: 'Delete folder' };
+    if (side === 'local') {
+      if (!await reviewScript('Delete this local folder?', details, AbortSignal.timeout(180000), options)) return false;
+      await deleteLocalFolder(directory);
+    } else {
+      const target = connection(id);
+      if (!await reviewServerAction(target, 'Delete this folder via SFTP', details, AbortSignal.timeout(180000), options)) return false;
+      await deleteRemoteFolder(target.profile, directory, AbortSignal.timeout(300000));
+    }
+    return true;
   },
   detectLogs: ({ id }) => detectLogs(connection(id).profile),
   readLog: ({ id, file }) => readLogWithSudoFallback(connection(id), remotePath(file)),
@@ -835,21 +1285,24 @@ const actions = {
   },
   stopLogRecording: ({ id, recordingId }) => logRecorder.stop(logScope(server(id)), recordingId),
   copyLogRecording: ({ id, recordingId }) => clipboard.writeText(logRecorder.copyText(logScope(server(id)), recordingId)),
-  transfer: async ({ id, transferId, direction, local, remote }) => {
+  transfer: async ({ id, transferId, direction, local, remote, kind = '-' }) => {
     const target = connection(id);
     if (direction !== 'upload' && direction !== 'download') throw new Error('Invalid transfer direction.');
+    if (kind !== '-' && kind !== 'd') throw new Error('Choose a regular file or folder to transfer.');
     if (typeof local !== 'string' || !path.isAbsolute(local)) throw new Error('Enter an absolute local path.');
     const upload = direction === 'upload';
     remote = remotePath(remote);
     const paths = (upload ? 'From this Mac\n' + local + '\n\nTo the server\n' + remote
-      : 'From the server\n' + remote + '\n\nTo this Mac\n' + local) + '\n\nThe destination may be replaced.';
+      : 'From the server\n' + remote + '\n\nTo this Mac\n' + local) + (kind === 'd'
+        ? '\n\nCopy this folder and all its contents. The destination folder must not already exist.'
+        : '\n\nThe destination may be replaced.');
     if (!await reviewServerAction(target, upload ? 'Upload via SFTP' : 'Download via SFTP',
       paths, AbortSignal.timeout(180000))) return false;
     const controller = new AbortController();
     transfers.set(transferId, controller);
     publish('transfer', { transferId, status: 'Transferring' });
     try {
-      await transferFile(target.profile, direction, local, remote, {
+      await (kind === 'd' ? transferDirectory : transferFile)(target.profile, direction, local, remote, {
         signal: controller.signal,
         onProgress: progress => publish('transfer', { transferId, status: 'Transferring', ...progress })
       });
@@ -860,26 +1313,39 @@ const actions = {
   cancelTransfer: ({ transferId }) => transfers.get(transferId)?.abort(),
   processMonitorStart: ({ id, monitorId }) => {
     if (typeof monitorId !== 'string' || !/^[a-f0-9-]{36}$/.test(monitorId)) throw new Error('Invalid process monitor ID.');
-    const { profile } = connection(id);
+    const { profile, owner: scopeOwner } = connection(id);
     stopProcessMonitor();
     const stop = startProcessMonitor(profile, update => {
       if (processMonitor?.id !== monitorId) return;
       if (update.error) stopProcessMonitor();
       publish('processMonitor', { monitorId, ...update });
     });
-    processMonitor = { id: monitorId, serverId: id, stop };
+    processMonitor = { id: monitorId, serverId: id, owner: scopeOwner, stop };
   },
   processMonitorStop: ({ monitorId }) => {
     if (processMonitor?.id === monitorId) stopProcessMonitor();
   },
   terminalStart: ({ id }) => startTerminal(id).terminalId,
-  terminalCheck: ({ id, check }) => {
+  terminalRebootStatus: async payload => {
+    const { profile } = terminalConnection(payload);
+    const result = await ssh(profile,
+      "if [ -e /run/reboot-required ]; then printf 'required'; else printf 'not-required'; fi",
+      { signal: AbortSignal.timeout(15000), limit: 4096 });
+    if (result.code !== 0 || !sameConnection(profile, terminalConnection(payload).profile)) {
+      throw new Error('Could not check reboot status.');
+    }
+    const status = result.stdout.trim();
+    if (!['required', 'not-required'].includes(status)) throw new Error('Unknown reboot status.');
+    return status === 'required';
+  },
+  terminalCheck: ({ id, terminalId, check }) => {
     const command = terminalChecks.get(check);
     if (!command) throw new Error('Unknown terminal check.');
-    startRunTerminal(server(id), command.source, command.name, {});
+    const target = terminalConnection({ id, terminalId });
+    startRunTerminal(target.item, command.source, command.name, { owner: target.owner, runId: target.runId });
   },
-  terminalReboot: async ({ id }) => {
-    const target = connection(id);
+  terminalReboot: async payload => {
+    const target = terminalConnection(payload);
     const { response } = await dialog.showMessageBox(window, {
       type: 'warning',
       message: `Reboot ${targetName(target)}?`,
@@ -889,10 +1355,10 @@ const actions = {
       cancelId: 0
     });
     if (response !== 1) return;
-    if (!sameConnection(target.profile, connection(id).profile)) {
+    if (!sameConnection(target.profile, terminalConnection(payload).profile)) {
       throw new Error('The SSH profile changed. Review the reboot again.');
     }
-    startRunTerminal(target.item, 'sudo reboot', 'sudo reboot', {});
+    startRunTerminal(target.item, 'sudo reboot', 'sudo reboot', { owner: target.owner, runId: target.runId });
   },
   terminalCopy: ({ text }) => {
     if (typeof text !== 'string') throw new Error('Invalid terminal output.');
@@ -914,7 +1380,7 @@ const actions = {
   terminalFillSudo: ({ terminalId, prompt }) => {
     const session = terminals.get(terminalId);
     if (!session?.sudoPrompt || session.sudoPrompt !== prompt) throw new Error('This sudo prompt is no longer active.');
-    const { profile } = connection(session.serverId);
+    const { profile } = connection(session.serverId, session.owner);
     if (!sameConnection(session.profile, profile)) throw new Error('The SSH profile changed. Reopen the terminal to use its saved password.');
     const password = savedSudoPassword(profile);
     setSudoPrompt(terminalId, session, null);
@@ -927,7 +1393,7 @@ const actions = {
     terminals.delete(terminalId);
     session?.terminal.kill();
   },
-  batch: ({ ids, concurrency, parallel }) => batch(ids, concurrency, parallel === true),
+  batch: ({ ids = [], targets, parallel }) => batch(ids, parallel === true, targets),
   recheck: async ({ id }) => {
     const { profile } = connection(id);
     const result = await updates.probe(profile);
@@ -949,32 +1415,56 @@ const actions = {
     writeScript(script, state);
     return script;
   },
-  runScripts: async ({ id, revision, serverIds, runId, preflightEnabled, fleet }) => {
+  deleteScript: ({ id, revision }) => {
+    const current = findScript(id);
+    if (current.kind === 'update') throw new Error('Preflight and upgrade scripts cannot be deleted.');
+    if (current.revision !== revision) throw new Error('The script changed. Open the latest version and try again.');
+    const scopes = owner ? [state, account()] : [state];
+    const previous = scopes.map(scope => scope.scripts);
+    const deleted = state.deletedScripts;
+    for (const scope of scopes) {
+      scope.scripts = { ...scope.scripts };
+      delete scope.scripts[id];
+    }
+    // Bundled scripts need a persisted marker to keep them removed after restart.
+    state.deletedScripts = { ...deleted, [id]: true };
+    try { save(); }
+    catch (error) {
+      scopes.forEach((scope, index) => { scope.scripts = previous[index]; });
+      state.deletedScripts = deleted;
+      throw error;
+    }
+    const remaining = scriptList();
+    publish('scripts', { scripts: remaining });
+    return remaining;
+  },
+  runScripts: async ({ id, revision, serverIds = [], targets: refs, runId, preflightEnabled }) => {
     const includeAccount = Boolean(owner);
     const script = findScript(id, includeAccount);
     if ((script.kind !== 'saved' && script.id !== updateScripts.preflight.id) || script.revision !== revision) {
       throw new Error('Select the latest runnable script.');
     }
-    const targets = [...new Set(serverIds.map(String))].map(connection);
+    const targets = selectedConnections(serverIds, refs);
     if (!targets.length) throw new Error('Select at least one server.');
-    const names = targets.map(targetName);
+    const names = targets.map(refs ? fleetTargetName : targetName);
     const isReboot = script.id === rebootScript.id;
     const plan = scriptPreflight(script);
-    const enabled = plan?.mode === 'optional' &&
-      (typeof preflightEnabled === 'boolean' ? preflightEnabled : plan.defaultEnabled);
+    const enabled = plan?.mode === 'required' || (plan?.mode === 'optional' &&
+      (typeof preflightEnabled === 'boolean' ? preflightEnabled : plan.defaultEnabled));
     const signal = AbortSignal.timeout(180000);
     const approved = await reviewScript('Run ' + script.name + ' on ' + targets.length + ' server' +
       (targets.length === 1 ? '?' : 's?'), script.source, signal,
       { targets: names, terminalOnly: !isReboot,
         preflight: plan && { mode: plan.mode, description: plan.description, enabled } });
     if (!approved) return false;
-    const concurrent = isReboot ? 1 : fleet === true ? targets.length : 3;
+    const concurrent = isReboot ? 1 : targets.length;
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(concurrent, targets.length) }, async () => {
       while (next < targets.length) {
         const target = targets[next++];
         const serverId = target.item.id;
-        const emit = details => publish('scriptRunRow', { runId, serverId, ...details });
+        const emit = details => publish('scriptRunRow', { runId, serverId,
+          targetKey: refs ? fleetKey(serverId, target.owner) : serverId, ...details });
         let result;
         try {
           result = await runSavedScript(script, target, includeAccount, AbortSignal.timeout(enabled ? 180000 : 155000),
@@ -985,7 +1475,9 @@ const actions = {
         emit(result);
         if (isReboot && result.status !== 'Reboot verified') {
           for (const pending of targets.slice(next)) {
-            publish('scriptRunRow', { runId, serverId: pending.item.id, status: 'Skipped', output: 'A previous server did not pass reboot verification.' });
+            publish('scriptRunRow', { runId, serverId: pending.item.id,
+              targetKey: refs ? fleetKey(pending.item.id, pending.owner) : pending.item.id,
+              status: 'Skipped', output: 'A previous server did not pass reboot verification.' });
           }
           return;
         }
@@ -993,7 +1485,30 @@ const actions = {
     }));
     return true;
   },
-  chats: ({ chats }) => { state.chats = chats; save(); },
+  chats: ({ chats }) => {
+    // Remote-origin records are host-owned. A renderer autosave from before an
+    // SSE update must neither erase nor replace them or their durable retry keys.
+    const remote = state.chats.filter(item => item.remote);
+    const ids = new Set(remote.map(item => item.id));
+    const previous = state.chats;
+    state.chats = [...chats.filter(item => !item.remote && !ids.has(item.id)), ...remote];
+    try { save(); } catch (error) { state.chats = previous; throw error; }
+  },
+  remoteDesktopMessage: ({ id, content, idempotencyKey, model }) => {
+    const item = state.chats.find(item => item.id === id && item.remote);
+    if (!item) throw new Error('Conversation not found.');
+    return remoteChat.desktopSubmit(id, { content, idempotencyKey, model });
+  },
+  deleteRemoteConversation: ({ id }) => {
+    const item = state.chats.find(item => item.id === id && item.remote);
+    if (!item) return;
+    if (['queued', 'streaming', 'awaiting_approval'].includes(item.generation?.status)) throw new Error('Stop the reply before deleting this conversation.');
+    // Keep a tombstone and its keys so an old retry cannot create a generation.
+    // Hiding on desktop does not transfer access to another device.
+    const previous = state.chats;
+    state.chats = state.chats.map(chat => chat.id === id ? { ...chat, desktopHidden: true } : chat);
+    try { save(); } catch (error) { state.chats = previous; throw error; }
+  },
   saveModelSettings: ({ baseUrl, defaultModelId, systemPrompt }) => {
     if (typeof defaultModelId !== 'string') throw new Error('Enter a valid model ID.');
     const nextBaseUrl = typeof baseUrl === 'string' && !baseUrl.trim() ? '' : normalizeModelBaseUrl(baseUrl);
@@ -1018,132 +1533,12 @@ const actions = {
       return { model: defaultModel(models, defaultModelId), models };
     } catch (error) { return { model: defaultModel([], defaultModelId), models: [], error: error.message }; }
   },
-  chat: payload => chat(payload, publish, async (proposal, signal) => {
-    let reviewStarted = false;
-    const reviewLibrary = (...args) => {
-      reviewStarted = true;
-      return reviewScript(...args);
-    };
-    try {
-      const includeAccount = Boolean(payload.serverId && !isLocalId(payload.serverId) && owner);
-      if (proposal.action === 'readScript' || proposal.action === 'editScript') {
-        if (payload.serverId) server(payload.serverId);
-        const current = findScript(proposal.id, includeAccount);
-        if (proposal.action === 'readScript') {
-          const accepted = await reviewLibrary('Read ' + current.name + ' and share it with the local model?', current.source, signal);
-          signal.throwIfAborted();
-          return accepted
-            ? { heading: current.name, output: current.source, language: 'bash' }
-            : 'Script read denied.';
-        }
-        const name = current.kind === 'update' ? current.name.replace(/\.sh$/, '-custom.sh') : current.name;
-        const next = suggestedScript(name, proposal.source);
-        const accepted = await reviewLibrary('Save changes to ' + next.name + '?', next.source, signal,
-          { previousSource: current.source, approvalLabel: current.kind === 'update' ? 'Save edited copy' : 'Approve changes' });
-        signal.throwIfAborted();
-        if (!accepted) return 'Script update denied.';
-        const updated = editScript(current, next.name, next.source, includeAccount);
-        return 'Saved ' + updated.name + '.\nScript ID: ' + updated.id;
-      }
-      if (proposal.action === 'addScript') {
-        if (payload.serverId) server(payload.serverId);
-        const scope = includeAccount ? account() : state;
-        const script = suggestedScript(proposal.name, proposal.source);
-        if (scope.scripts?.[script.id]) return script.name + ' is already saved.\nScript ID: ' + script.id;
-        const accepted = await reviewLibrary('Save ' + script.name + ' to Scripts?', script.source, signal);
-        signal.throwIfAborted();
-        if (!accepted) return 'Script save denied.';
-        retainScript(script, scope);
-        return 'Saved ' + script.name + ' to Scripts.\nScript ID: ' + script.id;
-      }
-      const connectionTarget = connection(payload.serverId);
-      const { item, profile } = connectionTarget;
-      const target = targetName(connectionTarget);
-      const review = (message, details, options) => {
-        reviewStarted = true;
-        return reviewServerAction(connectionTarget, message, details, signal, options);
-      };
-      if (proposal.action === 'runScript') {
-        const script = scripts(includeAccount).find(script => script.kind === 'saved' && script.id === proposal.id);
-        if (!script) throw new Error('Choose a saved script from Scripts.');
-        const plan = scriptPreflight(script);
-        const approved = await review('Run ' + script.name, script.source, { terminalOnly: script.id !== rebootScript.id,
-          preflight: plan && { mode: plan.mode, description: plan.description,
-            enabled: plan.defaultEnabled, selectable: plan.mode === 'optional' } });
-        if (!approved) return 'Script run denied.';
-        const result = await runSavedScript(script, { item, profile }, includeAccount, signal,
-          { chatId: payload.id, preflight: approved.preflightEnabled ? plan : null });
-        return { heading: script.name + ' on ' + target + '\n' + result.status, output: result.output };
-      }
-      if (proposal.action === 'read') {
-        const source = remotePath(proposal.path);
-        if (!await review('Read a file via SFTP', source + '\nRead and share up to ' + chatFileLimitLabel +
-          ' with the local model. The file must fit within the model’s context window.')) return 'Denied by operator.';
-        const bytes = await readRemote(profile, source, signal, chatFileLimit);
-        return fileReadResult(source, bytes);
-      }
-      if (proposal.action === 'download') {
-        const source = remotePath(proposal.path);
-        const destination = await dialog.showSaveDialog(window, { title: 'Download from ' + target, defaultPath: path.basename(source) });
-        if (destination.canceled || !await review('Download a file via SFTP',
-          'From the server\n' + source + '\n\nTo this Mac\n' + destination.filePath + '\n\nThe destination may be replaced.')) return 'Denied by operator.';
-        await transferFile(profile, 'download', destination.filePath, source, { signal });
-        return 'Downloaded to the operator’s chosen location.';
-      }
-      if (proposal.action === 'create' || proposal.action === 'update') {
-        const destination = remotePath(proposal.path);
-        if (typeof proposal.content !== 'string' || proposal.content.length > 12000) throw new Error('File proposals support up to 12,000 characters of text.');
-        let previous;
-        if (proposal.action === 'update') {
-          if (!await review('Read the current file via SFTP', destination + '\nThe snapshot stays in the app.')) return 'Denied by operator.';
-          const metadata = await remoteMetadata(profile, destination, signal);
-          const contents = await readRemote(profile, destination, signal);
-          if (contents.length > 12000 || contents.includes(0)) throw new Error('File update review supports small text files.');
-          previous = { metadata, contents };
-        }
-        const preview = destination + '\n\n' + (previous ? 'Current contents:\n' + previous.contents.toString('utf8') + '\n\n' : '') + 'Proposed contents:\n' + proposal.content;
-        if (!await review(proposal.action === 'create' ? 'Create a file via SFTP' : 'Replace a file via SFTP', preview)) return 'Denied by operator.';
-        await withTemp(async temporary => {
-          await fsp.writeFile(temporary, proposal.content, { mode: 0o600 });
-          await transferFile(profile, 'upload', temporary, destination, { signal, exclusive: !previous, previous });
-        });
-        return 'Saved ' + destination;
-      }
-      if (proposal.action === 'command') {
-        const commands = { uptime: 'uptime', disk: 'df -h', memory: 'free -h', os: 'cat /etc/os-release' };
-        if (typeof proposal.command !== 'string' || !proposal.command.trim() ||
-            Buffer.byteLength(proposal.command) > 12000) {
-          throw new Error('The command must contain between 1 and 12,000 bytes of shell source.');
-        }
-        if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(proposal.command)) {
-          throw new Error('The command contains control characters that cannot be displayed in the review.');
-        }
-        if (!Object.hasOwn(commands, proposal.command)) {
-          if (!await review('Run a command', proposal.command, {
-            sourceLabel: 'Shell command', approvalLabel: 'Approve and open SSH terminal',
-            detail: 'Answer any prompts in the SSH terminal. The terminal stays open after the command exits.'
-          })) return 'Denied by operator.';
-          startRunTerminal(item, proposal.command, 'Chat command', { chatId: payload.id });
-          return 'Opened SSH terminal on ' + target + '.';
-        }
-        const command = commands[proposal.command];
-        if (!await review('Run a command', command, { sourceLabel: 'Shell command' })) return 'Denied by operator.';
-        const result = await ssh(profile, command, { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]), limit: 64000 });
-        const output = result.stdout && result.stderr && !result.stdout.endsWith('\n')
-          ? result.stdout + '\n' + result.stderr : result.stdout + result.stderr;
-        return { heading: 'Exit ' + result.code, output, command };
-      }
-      throw new Error('Unsupported proposal.');
-    } catch (error) {
-      signal.throwIfAborted();
-      // Before review, only proposal validation and local lookups have run.
-      // Once review starts, failures may follow execution and must not be retried.
-      if (!reviewStarted) error.proposalNotExecuted = true;
-      throw error;
-    }
-  }, scripts(Boolean(payload.serverId && !isLocalId(payload.serverId) && owner)).map(({ id, name, kind }) => ({ id, name, kind })),
-  modelSettings(payload.serverId)),
-  stopChat: ({ id }) => stopChat(id)
+  chat: payload => {
+    if (state.chats.some(item => item.id === payload.id && item.remote)) throw new Error('Use the persisted conversation message action.');
+    return desktopChat(payload);
+  },
+  stopChat: ({ id, generationId }) => state.chats.some(item => item.id === id && item.remote)
+    ? remoteChat.desktopStop(id, generationId) : stopChat(id)
 };
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -1186,9 +1581,11 @@ else app.whenReady().then(() => {
   try { state = JSON.parse(fs.readFileSync(storage, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; state = { accounts: {}, chats: [] }; }
   state.local ??= { servers: {}, runs: [] };
-  if (state.serverBackup) {
-    owner = state.serverBackup.owner;
-    inventory = new Map(state.serverBackup.servers.map(item => [item.id, item]));
+  migrateBackups(state);
+  const backup = state.serverBackups[state.activeBackupOwner] || Object.values(state.serverBackups).at(-1);
+  if (backup) {
+    owner = backup.owner;
+    inventory = new Map(backup.servers.map(item => [item.id, item]));
   }
   for (const account of [state.local, ...Object.values(state.accounts)]) {
     for (const run of account.runs) for (const row of run.rows) {
@@ -1197,6 +1594,80 @@ else app.whenReady().then(() => {
     }
   }
   restoreLogin = restoreRememberedLogin();
+  try {
+    remoteChat = createRemoteChat({
+      getChats: () => state.chats,
+      commit(chats, changed) {
+        const previous = state.chats;
+        state.chats = chats;
+        try { save(); } catch (error) { state.chats = previous; throw error; }
+        if (changed) publish('remoteChatChanged', { chat: changed });
+      },
+      authorize: (...args) => remoteService().authorizeChat(...args),
+      target: key => remoteCatalog().servers.find(item => item.key === key),
+      requiresDesktopApproval: id => remoteService().chatRequiresDesktopApproval(id),
+      execute: (payload, context) => desktopChat(payload, context),
+      stop: stopChat,
+      emit: (...args) => remoteControl?.chatEvent(...args)
+    });
+    remoteControl = createRemoteControl({
+      chat: remoteChat,
+      monitorProcesses: startRemoteProcessMonitor,
+      directory: path.join(app.getPath('userData'), 'remote-control'),
+      catalog: remoteCatalog,
+      notify: () => publish('remoteControlChanged', {}),
+      review: ({ client, target, script }, signal) => reviewScript(
+        client.name + ' requests ' + script.name + ' on ' + target.title + '?', script.source, signal,
+        { targets: [target.group + ' · ' + target.title], plainText: true }),
+      async executeScript({ script, target, runId, onOutput, onProgress, authorize }) {
+        if (loginPending || inventoryRefresh || disconnectPending || credentialTransferPending) throw new Error('Wait for desktop account changes to finish.');
+        const current = findScript(script.id, Boolean(script.owner), script.owner);
+        if (scriptVersion(current) !== script.version) throw new Error('The script changed. Approve its new version in Electron.');
+        const selected = connection(target.serverId, target.owner);
+        pendingRequests++;
+        try {
+          return await runSavedScript(current, selected, Boolean(script.owner), AbortSignal.timeout(180000),
+            { scriptOwner: script.owner, run: { runId, remote: true, onOutput, onProgress, authorize }, preflight: scriptPreflight(current) });
+        } finally { pendingRequests--; }
+      },
+      openTerminal: (target, { terminalId }) => {
+        if (loginPending || disconnectPending || credentialTransferPending) throw new Error('Wait for desktop account changes to finish.');
+        return startTerminal(target.serverId, { owner: target.owner, terminalId }).terminalId;
+      },
+      writeTerminal: (terminalId, data) => {
+        terminalConnection({ terminalId });
+        actions.terminalWrite({ terminalId, data });
+      },
+      resizeTerminal: (terminalId, cols, rows) => actions.terminalResize({ terminalId, cols, rows }),
+      closeTerminal: terminalId => actions.terminalClose({ terminalId }),
+      async terminalStatus(terminalId) {
+        const target = terminalConnection({ terminalId });
+        return { hasSudoPassword: Boolean(target.profile.encryptedSudoPassword),
+          rebootRequired: await actions.terminalRebootStatus({ terminalId }) };
+      },
+      fillTerminalSudo(terminalId, prompt) {
+        terminalConnection({ terminalId });
+        actions.terminalFillSudo({ terminalId, prompt });
+      },
+      async rebootTerminal({ terminalId, signal, authorize, createTerminal }) {
+        authorize();
+        const target = terminalConnection({ terminalId });
+        const approved = await reviewServerAction(target, 'Reboot server', 'sudo reboot', signal,
+          { sourceLabel: 'Shell command', approvalLabel: 'Reboot server',
+            detail: 'Runs sudo reboot in a new SSH session. A reboot interrupts active sessions and services.' });
+        signal.throwIfAborted();
+        authorize();
+        if (!approved) return {};
+        const nextId = createTerminal();
+        startRunTerminal(target.item, 'sudo reboot', 'sudo reboot', { owner: target.owner, terminalId: nextId });
+        return { terminalId: nextId };
+      }
+    });
+    remoteControl.restore().then(() => publish('remoteControlChanged', {})).catch(error => console.warn('Remote control:', error.message));
+  } catch (error) {
+    remoteControlError = 'Remote control could not start: ' + error.message;
+    console.warn(remoteControlError);
+  }
   ipcMain.handle('desktop:request', async (event, action, payload) => {
     if (!window || window.isDestroyed() || event.sender !== window.webContents || !event.senderFrame ||
       event.senderFrame !== event.sender.mainFrame || event.senderFrame.url !== pathToFileURL(entry).href ||
@@ -1266,5 +1737,9 @@ else app.whenReady().then(() => {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   if (activeBatch) { event.preventDefault(); activeBatch.stopped = true; }
-  else logRecorder?.stopMatching(() => true);
+  else {
+    try { remoteControl?.shutdown(); }
+    catch (error) { console.warn('Could not save remote-control shutdown:', error.message); }
+    logRecorder?.stopMatching(() => true);
+  }
 });

@@ -44,3 +44,17 @@ pnpm exec electron . --smoke-test
 ```
 
 This preview uses local JSON history, multiple terminal sessions per project, and system OpenSSH for SSH and SFTP. The native approval dialog previews full text for small file changes. The app sends a downloaded file to the model only through an approved read. Review [the plan](PLAN.md) for the remaining production requirements.
+
+## Mobile remote control
+
+Open **Settings → Manage remote devices** to enable the HTTPS API and create a pairing invitation.
+After pairing, select each device's permitted servers and script versions. Allow or deny terminal access separately.
+Keep **Require desktop approval for each script run** enabled for local confirmation, or disable it for approved unattended runs.
+Mobile cannot create, edit, or delete scripts. Changed scripts require approval again.
+
+The API uses direct HTTPS with certificate pinning over LAN, Wi-Fi, or Tailscale.
+The default port is `47832`. Remote control starts disabled.
+The computer must stay awake with Transformable running. Approved scripts can use existing saved sudo credentials inside Electron.
+
+Read [the API contract](docs/REMOTE_CONTROL_API.md) for pairing, permissions, endpoints, and reconnect behavior.
+Use [the mobile-agent prompt](docs/TRANSFORMABLE_MOBILE_AGENT_PROMPT.md) to implement the phone client.

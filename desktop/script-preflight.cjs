@@ -32,11 +32,7 @@ fi
 `;
 }
 
-function optionalPreflight(source, nodeTemplate, workerTemplate) {
-  if (source === nodeTemplate) {
-    const probe = before(nodeTemplate, '\n. "$NVM_DIR/nvm.sh"');
-    if (probe) return { mode: 'optional', defaultEnabled: true, description: 'Check that nvm is installed for the SSH user.', probe };
-  }
+function optionalPreflight(source, workerTemplate) {
   const probe = workerProbe(source, workerTemplate);
   if (probe) return { mode: 'optional', defaultEnabled: true, description: 'Check the Laravel app, PHP, and configured Supervisor group.', probe };
   return shell;
