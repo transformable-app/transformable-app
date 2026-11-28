@@ -2,3 +2,6 @@ onlyBuiltDependencies:
   - electron
   - esbuild
   - node-pty
+overrides:
+  '@electron/universal>minimatch': ^11.0.9
+  'app-builder-lib>minimatch': ^11.0.9
