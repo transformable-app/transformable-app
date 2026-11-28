@@ -5,6 +5,7 @@ on:
   push:
     tags:
       - 'v*'
+      - '[0-9]*'
 
 permissions:
   contents: read
@@ -43,8 +44,8 @@ jobs:
         run: |
           node <<'NODE'
           const { version } = require('./package.json');
-          if (process.env.RELEASE_TAG !== `v${version}`) {
-            throw new Error(`Release tag must match package.json: v${version}`);
+          if (process.env.RELEASE_TAG.replace(/^v/, '') !== version) {
+            throw new Error(`Release tag must match package.json: ${version} or v${version}`);
           }
           NODE
 

@@ -1556,7 +1556,19 @@ const actions = {
     ? remoteChat.desktopStop(id, generationId) : stopChat(id)
 };
 
-if (!app.requestSingleInstanceLock()) app.quit();
+function focusMainWindow() {
+  if (!window || window.isDestroyed()) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+app.on('second-instance', focusMainWindow);
+app.on('activate', focusMainWindow);
+
+if (!app.requestSingleInstanceLock()) {
+  console.log('Transformable is already running. Quit the existing app before starting this checkout.');
+  app.quit();
+}
 else app.whenReady().then(() => {
   const iconPath = path.join(__dirname, 'app-icon.png');
   if (app.dock) {
