@@ -4,16 +4,19 @@ Desktop workspace for servers, SSH terminals, SFTP transfers, maintenance script
 
 Built with Electron, React, Vite, and system OpenSSH.
 
+Use [transformable.app](https://transformable.app) to start your own self hosted cloud.
+
 ## Features
 
 - **Server workspace** – Add local SSH hosts or load servers from a transformable.app account.
 - **Dashboard** – Open the transformable.app web dashboard inside the desktop app.
 - **AI chat** – Use LM Studio or another OpenAI-compatible server, with a model selection for each chat.
 - **SSH terminals** – Open multiple sessions per server, with up to four sessions in each group.
-- **Files** – Browse local and remote folders, then upload or download files over SFTP.
+- **Files** – Browse local and remote folders, remember each server's last locations, and transfer files over SFTP.
 - **Processes** – Monitor server resources and running processes over SSH.
 - **Logs** – Discover server logs, open a log path, and save local recordings.
 - **Scripts** – Create and edit shell scripts, or use bundled scripts for Ubuntu, Node.js, Docker, Nginx, and Laravel maintenance.
+- **Database dumps** – Save MySQL SQL files or a compressed MongoDB archive on the server, then download them through **Files**.
 - **Fleet Scripts** – Run scripts across local servers and saved account servers, with live output and run history.
 - **Credential transfer** – Export and import SSH usernames and sudo passwords through an encrypted `.tcredentials` file.
 - **Mobile remote control** – Pair Transformable Mobile through a QR code. Grant access to servers, scripts, terminals, and desktop AI chat.
@@ -100,6 +103,10 @@ Interactive SSH sessions use system OpenSSH and the app's terminal view.
 
 The **Files** view has separate local and remote panes. Each pane has its own folder navigation and file selection.
 
+The app remembers the last local and remote folders for each server. Account server locations stay separate for each account.
+
+**Choose folder** opens the system folder picker for the local pane. File sizes appear in MB.
+
 Uploads and downloads use system SFTP. The app asks for approval before an overwrite.
 
 ### Processes
@@ -117,6 +124,7 @@ The script library includes Ubuntu preflight and upgrade scripts, plus maintenan
 - **Ubuntu** – Update checks, routine upgrades, distribution upgrades, package repair, cache cleanup, and reboot checks.
 - **Node.js** – Upgrade scripts for Node.js 22, 24, and 26.
 - **Services** – Docker health, Nginx upgrade and reload, Laravel worker health and restart, and service diagnostics.
+- **Databases** – MySQL dumps with one SQL file per database, and compressed MongoDB archives.
 - **Diagnostics** – Disk pressure, TLS expiry, scheduled jobs, runtime security, and out-of-memory reports.
 
 **Scripts** supports saved shell scripts. Editing a built-in Ubuntu update script creates a custom copy.
@@ -126,6 +134,21 @@ The script library includes Ubuntu preflight and upgrade scripts, plus maintenan
 Some scripts require preflight checks. The run review shows the script source and applicable preflight options before execution.
 
 Test update scripts on disposable Ubuntu hosts before use on production servers.
+
+### Database dumps
+
+The database scripts save files under `$HOME/database-backups` on the selected server. Each run creates a separate folder and prints its path.
+
+- **mysql-dump-all.sh** – Requires `mysql` and `mysqldump`. The default database user is `forge`. The script prompts once for the MySQL password in the SSH terminal. It dumps databases visible to that user, excluding `information_schema`, `performance_schema`, and `sys`.
+- **mongodb-dump.sh** – Requires MongoDB Database Tools (`mongodump`). The script creates `mongodb.archive.gz` for databases accessible to the configured connection.
+
+Before a run, edit the script's connection settings for your server. MySQL supports a private option file through `defaults_file`. MongoDB supports a private YAML file through `config_file`.
+
+For a consistent live MongoDB replica-set backup, set `use_oplog=yes`. If a consistent snapshot is required without this option, pause writes.
+
+MySQL uses a separate InnoDB snapshot for each database. During the dump, avoid schema changes and pause writes to nontransactional tables.
+
+After a successful run, download the files through **Files**. A failed dump retains its incomplete output with a `.partial` suffix.
 
 ## Settings
 
@@ -211,6 +234,7 @@ The [remote control API contract](docs/REMOTE_CONTROL_API.md) describes pairing,
 | `pnpm dev` | Start the Vite development server. |
 | `pnpm build` | Build the frontend into `dist/`. |
 | `pnpm build:mac` | Build the macOS app for Apple Silicon. |
+| `pnpm build:mac:release` | Build Apple Silicon DMG and ZIP files. |
 | `node --test desktop/*.test.cjs src/*.test.js` | Run the automated tests. |
 
 `pnpm dev` starts Vite only. The desktop bridge requires Electron.
@@ -265,6 +289,14 @@ If **Connect to** fails, examine the terminal that runs `pnpm start` for `[ssh-t
 Each attempt records profile validation errors, launch errors, and the SSH exit status. The app's terminal shows SSH output.
 
 Before retrying, verify the SSH profile and the host key with system OpenSSH.
+
+### Local folder access is denied
+
+1. In **Files**, click **Choose folder** in the local pane.
+2. Select the folder in the system picker.
+3. If macOS still blocks access, open **System Settings → Privacy & Security → Files and Folders**.
+4. Enable access for Transformable, or Electron during development.
+5. Try the folder again.
 
 ### Chat cannot connect
 

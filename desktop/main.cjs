@@ -1238,8 +1238,23 @@ const actions = {
     closeServerSessions(serverId => serverId === id);
     return localInventory();
   },
+  chooseLocalFolder: async ({ directory }) => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(window, {
+      title: 'Choose a local folder',
+      defaultPath: typeof directory === 'string' && path.isAbsolute(directory) ? directory : app.getPath('home'),
+      properties: ['openDirectory']
+    });
+    return canceled ? null : filePaths[0] || null;
+  },
   localList: async ({ directory }) => {
-    const entries = await fsp.readdir(directory, { withFileTypes: true });
+    const entries = await fsp.readdir(directory, { withFileTypes: true }).catch(error => {
+      if (['EACCES', 'EPERM'].includes(error.code)) {
+        throw new Error(process.platform === 'darwin'
+          ? 'Permission denied for this folder. Use Choose folder to select it and allow access. If access is still blocked, enable folder access for Transformable (or Electron when running in development) in System Settings → Privacy & Security → Files and Folders, then try again.'
+          : 'Permission denied for this folder. Choose another folder or check its access permissions.');
+      }
+      throw error;
+    });
     return { directory, entries: await Promise.all(entries.map(async entry => {
       const stat = await fsp.lstat(path.join(directory, entry.name)).catch(() => null);
       return { name: entry.name, kind: entry.isDirectory() ? 'd' : entry.isSymbolicLink() ? 'l' : entry.isFile() ? '-' : '?', size: stat?.size, modified: stat?.mtime.toISOString() };

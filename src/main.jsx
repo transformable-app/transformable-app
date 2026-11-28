@@ -11,6 +11,7 @@ import { ServerLogs } from './ServerLogs.jsx';
 import { TerminalAction } from './TerminalAction.jsx';
 import { commandReplay } from './chatRetry.js';
 import { formatFileModified } from './fileDates.js';
+import { fileLocationKey, readFileLocations, rememberFileLocation } from './fileLocations.js';
 import { highlightTerminal } from './highlightTerminal.js';
 import { appThemes, getAppTheme } from './appThemes.js';
 import { TerminalThemeContext } from './TerminalThemeContext.js';
@@ -586,8 +587,8 @@ function App() {
           setView(scripts.length ? 'scripts' : 'chat');
         }}
         onSave={id => { setScriptId(id); setView('scripts'); }}/>}
-      {view === 'files' && server && <Files key={JSON.stringify([project, server.local ? profiles[project] : undefined])}
-        server={server} home={home} openLog={file => {
+      {view === 'files' && server && <Files key={JSON.stringify([fileLocationKey(owner, server), server.local ? profiles[project] : undefined])}
+        server={server} locationKey={fileLocationKey(owner, server)} home={home} openLog={file => {
           setLogSelections(previous => ({ ...previous, [logSelectionKey]: { file, fromFiles: true, launchId: makeId() } }));
           openTab('logs');
         }}/>}
@@ -1362,31 +1363,57 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
   </section>;
 }
 
-function Files({ server, home, openLog }) {
-  const [local, setLocal] = useState({directory: home, entries: []});
-  const [remote, setRemote] = useState({directory: '.', entries: []});
+function Files({ server, locationKey, home, openLog }) {
+  const [initialDirectories] = useState(() => readFileLocations(localStorage, locationKey, home));
+  const [local, setLocal] = useState({directory: initialDirectories.local, entries: []});
+  const [remote, setRemote] = useState({directory: initialDirectories.remote, entries: []});
   const [selection, setSelection] = useState({});
   const [errors, setErrors] = useState({});
   const [transfers, setTransfers] = useState([]);
   const [folderForm, setFolderForm] = useState(null);
   const [working, setWorking] = useState({});
   const [refreshingRemote, setRefreshingRemote] = useState(false);
+  const [localAccessDirectory, setLocalAccessDirectory] = useState(null);
   const [dropTarget, setDropTarget] = useState('');
   const [split, setSplit] = useState(50);
   const splitRoot = useRef(null);
+  const listRequests = useRef({ local: 0, remote: 0 });
   const directories = useRef({});
   directories.current = { local: local.directory, remote: remote.directory };
   const selectedRemote = remote.entries.find(item => item.name === selection.remote);
-  async function list(side, directory) {
+  async function list(side, directory, fallback) {
+    const requestId = ++listRequests.current[side];
     try {
       const value = await request(side === 'local' ? 'localList' : 'remoteList', { id: server.id, directory });
+      if (listRequests.current[side] !== requestId) return;
       (side === 'local' ? setLocal : setRemote)(value);
+      rememberFileLocation(localStorage, locationKey, side, value.directory);
+      if (side === 'local') setLocalAccessDirectory(null);
       setSelection(old => ({...old, [side]: ''})); setErrors(old => ({...old, [side]: ''}));
     } catch (error) {
+      if (listRequests.current[side] !== requestId) return;
+      if (side === 'local' && /permission denied|operation not permitted/i.test(error.message)) {
+        setLocalAccessDirectory(directory);
+        setErrors(old => ({ ...old, [side]: error.message }));
+        return;
+      }
+      if (fallback !== undefined && fallback !== directory) return list(side, fallback);
       setErrors(old => ({ ...old, [side]: error.message }));
     }
   }
-  useEffect(() => { list('local', home); list('remote', '.'); }, []);
+  useEffect(() => {
+    list('local', initialDirectories.local, home);
+    list('remote', initialDirectories.remote, '.');
+    return () => { listRequests.current.local++; listRequests.current.remote++; };
+  }, []);
+  async function chooseLocalFolder() {
+    try {
+      const directory = await request('chooseLocalFolder', { directory: localAccessDirectory || local.directory });
+      if (directory) await list('local', directory);
+    } catch (error) {
+      setErrors(old => ({ ...old, local: error.message }));
+    }
+  }
   async function refreshRemote() {
     setRefreshingRemote(true);
     try { await list('remote', remote.directory); }
@@ -1474,6 +1501,7 @@ function Files({ server, home, openLog }) {
       <form className="path" key={data.directory} onSubmit={event => { event.preventDefault(); list(side, new FormData(event.currentTarget).get('path')); }}>
         <button type="button" aria-label="Parent directory" onClick={() => list(side, data.directory.split('/').slice(0,-1).join('/') || '/')}><ArrowUp size={15}/></button>
         <input aria-label={title + ' path'} name="path" defaultValue={data.directory}/><button>Go</button>
+        {side === 'local' && <button type="button" onClick={chooseLocalFolder}>Choose folder</button>}
         {side === 'remote' && <button type="button" className="icon" aria-label="Refresh remote files" title="Refresh remote files"
           disabled={refreshingRemote} aria-busy={refreshingRemote} onClick={refreshRemote}><RotateCw size={15}/></button>}
       </form>
@@ -1508,7 +1536,9 @@ function Files({ server, home, openLog }) {
           onDoubleClick={() => { if (item.kind === 'd') list(side, join(data.directory, item.name)); }}
           onKeyDown={event => { if (item.kind === 'd' && event.key === 'Enter') { event.preventDefault(); list(side, join(data.directory, item.name)); } }}>
             {item.kind === 'd' && <Folder size={15}/>} {item.name}</button></td>
-          <td>{item.kind === '-' ? item.size : '—'}</td><td>{formatFileModified(item.modified)}</td>
+          <td>{item.kind === '-' && Number.isFinite(item.size)
+            ? item.size > 0 && item.size < 10_000 ? '<0.01 MB' : `${(item.size / 1_000_000).toFixed(2)} MB`
+            : '—'}</td><td>{formatFileModified(item.modified)}</td>
         </tr>)}
       </tbody></table></div>
     </div></React.Fragment>)}</div>
