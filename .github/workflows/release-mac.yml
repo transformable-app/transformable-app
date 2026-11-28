@@ -44,8 +44,9 @@ jobs:
         run: |
           node <<'NODE'
           const { version } = require('./package.json');
-          if (process.env.RELEASE_TAG.replace(/^v/, '') !== version) {
-            throw new Error(`Release tag must match package.json: ${version} or v${version}`);
+          const tag = process.env.RELEASE_TAG;
+          if (tag.replace(/^v/, '') !== version) {
+            throw new Error(`Release tag ${JSON.stringify(tag)} does not match package.json version ${JSON.stringify(version)}. Use ${version} or v${version}, or update package.json before tagging.`);
           }
           NODE
 
