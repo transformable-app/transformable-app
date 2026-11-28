@@ -24,23 +24,7 @@ Use [transformable.app](https://transformable.app) to start your own self hosted
 
 ## Screenshots
 
-Save screenshots in `docs/` with the filenames in the comments. Then remove `Add screenshot` and the surrounding `<!--` and `-->` markers from each cell.
-
-| Dashboard | Server Chat |
-| --- | --- |
-| Add screenshot <!-- ![Dashboard view](docs/transformable-dashboard.png) --> | Add screenshot <!-- ![Server chat view](docs/transformable-chat.png) --> |
-
-| SSH Terminal | Files |
-| --- | --- |
-| Add screenshot <!-- ![SSH terminal view](docs/transformable-terminal.png) --> | Add screenshot <!-- ![Files view](docs/transformable-files.png) --> |
-
-| Processes | Logs |
-| --- | --- |
-| Add screenshot <!-- ![Processes view](docs/transformable-processes.png) --> | Add screenshot <!-- ![Logs view](docs/transformable-logs.png) --> |
-
-| Fleet Scripts | Settings |
-| --- | --- |
-| Add screenshot <!-- ![Fleet Scripts view](docs/transformable-fleet-scripts.png) --> | Add screenshot <!-- ![Settings view](docs/transformable-settings.png) --> |
+![Transformable general chat workspace](docs/transformable-chat.png)
 
 ## Quick Start
 
