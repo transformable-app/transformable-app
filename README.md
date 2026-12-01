@@ -45,7 +45,7 @@ Requirements: macOS, Node.js 22 or later, pnpm, and system OpenSSH. AI chat also
 
 4. Select **Add local server** to save an SSH host or alias.
 5. Alternatively, select **Connect transformable.app** to load your account servers.
-6. Before the first SSH connection, verify and trust the server host key through system OpenSSH.
+6. Open **Terminal** to connect to the server. For a new host, verify the host key before you accept it.
 7. Open a server to use **Chat**, **Terminal**, **Processes**, **Files**, **Logs**, or **Updates**.
 
 An account is optional for local servers. SSH and SFTP require a network route from the Mac to each server.
@@ -80,6 +80,10 @@ The native approval dialog shows the full text for small file changes. A downloa
 ### Terminal
 
 Interactive SSH sessions use system OpenSSH and the app's terminal view.
+
+The terminal shows host key verification and SSH login prompts before the connection completes.
+After you accept a new host key, OpenSSH saves it in its known hosts file.
+Background operations require a trusted host key and authentication without prompts.
 
 **New session** opens another connection to the same server. Each group shows up to four sessions.
 

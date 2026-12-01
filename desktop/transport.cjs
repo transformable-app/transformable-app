@@ -4,12 +4,13 @@ const { randomUUID } = require('node:crypto');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
-function profileArgs(profile) {
+function profileArgs(profile, { interactive = false } = {}) {
   if (!profile || !/^(?!-)[a-zA-Z0-9_.:%-]+$/.test(profile.host)) {
     throw new Error('Choose a valid SSH host or alias in the project connection settings.');
   }
   const args = [
-    '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=' + (interactive ? 'ask' : 'yes'),
+    '-o', 'BatchMode=' + (interactive ? 'no' : 'yes'),
     '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
     '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'PermitLocalCommand=no',
     '-o', 'ConnectTimeout=12', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2'
@@ -93,10 +94,21 @@ async function sftpCopy(profile, command, { signal, onProgress }) {
   return withTemp(async batch => {
     await writeFile(batch, 'progress\n' + command + '\n', { mode: 0o600 });
     signal?.throwIfAborted();
+    const args = [...profileArgs(profile), '-b', batch, profile.host];
+    let terminal;
+    try {
+      terminal = require('node-pty').spawn('/usr/bin/sftp', args, {
+        cols: 120, rows: 24, cwd: tmpdir(), env: { ...process.env, LC_ALL: 'C' }
+      });
+    } catch {
+      // A native terminal launch can fail before SFTP starts (for example,
+      // posix_spawnp on macOS). The progress meter must not block the copy.
+      signal?.throwIfAborted();
+      await sftp(profile, command, { signal });
+      onProgress({ percent: 100 });
+      return;
+    }
     await new Promise((resolve, reject) => {
-      const terminal = require('node-pty').spawn('/usr/bin/sftp', [
-        ...profileArgs(profile), '-b', batch, profile.host
-      ], { cols: 120, rows: 24, env: { ...process.env, LC_ALL: 'C' } });
       let pending = '', diagnostics = '';
       function readLine(line) {
         const meter = /\s(\d{1,3})%\s+\d+(?:[KMGT]B)?\s+(\d+(?:\.\d+)?[KMGT]?B\/s)(?:\s|$)/.exec(line);
@@ -119,6 +131,7 @@ async function sftpCopy(profile, command, { signal, onProgress }) {
         else if (exitCode !== 0 || exitSignal) reject(new Error(diagnostics.trim() || 'SFTP failed.'));
         else resolve();
       });
+      if (signal?.aborted) abort();
     });
   });
 }

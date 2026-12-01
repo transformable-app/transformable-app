@@ -179,16 +179,17 @@ test('SFTP folder commands quote paths and distinguish unlinking from removing d
   await assert.rejects(transport.remoteMkdir({ host: 'example.test' }, '/srv/bad\ncommand'), /control or glob/);
 });
 
-test('copies and deletes folders through the real OpenSSH SFTP subsystem', async t => {
+test('copies bulk folders through real OpenSSH when the progress terminal cannot start', async t => {
   const server = ['/usr/libexec/sftp-server', '/usr/lib/openssh/sftp-server'].find(file => syncFs.existsSync(file));
   if (!server) return t.skip('OpenSSH sftp-server is not installed.');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'transformable-sftp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const transportFile = path.join(__dirname, 'transport.cjs');
   const localRequire = createRequire(transportFile);
+  let launchFailures = 0;
   const context = { module: { exports: {} }, process, AbortSignal, server,
     require(name) {
-      if (name === 'node-pty') return { spawn: (binary, args, options) => localRequire(name).spawn(binary, ['-D', server, ...args], options) };
+      if (name === 'node-pty') return { spawn() { launchFailures++; throw new Error('posix_spawnp failed.'); } };
       return localRequire(name);
     }
   };
@@ -204,15 +205,44 @@ test('copies and deletes folders through the real OpenSSH SFTP subsystem', async
   const profile = { host: 'local-subsystem' };
   const source = path.join(root, 'source'), remote = path.join(root, 'remote'), copy = path.join(root, 'copy');
   await tree(source);
-  await folders.transferDirectory(profile, 'upload', source, remote);
+  const count = 24;
+  for (let index = 0; index < count; index++) await fs.writeFile(path.join(source, 'nested', 'bulk-' + index), 'contents-' + index);
+  const progress = [];
+  await folders.transferDirectory(profile, 'upload', source, remote, { onProgress: event => progress.push(event.percent) });
   await assertTree(remote);
-  await folders.transferDirectory(profile, 'download', copy, remote);
+  assert.equal(progress.at(-1), 100);
+  progress.length = 0;
+  await folders.transferDirectory(profile, 'download', copy, remote, { onProgress: event => progress.push(event.percent) });
   await assertTree(copy);
+  assert.equal(progress.at(-1), 100);
+  assert.equal(launchFailures, 2 * (count + 3));
+  for (let index = 0; index < count; index++) {
+    assert.equal(await fs.readFile(path.join(remote, 'nested', 'bulk-' + index), 'utf8'), 'contents-' + index);
+    assert.equal(await fs.readFile(path.join(copy, 'nested', 'bulk-' + index), 'utf8'), 'contents-' + index);
+  }
   await folders.createRemoteFolder(profile, remote, 'new empty folder');
   const keep = path.join(root, 'keep');
   await fs.writeFile(keep, 'keep');
   await fs.symlink(keep, path.join(remote, 'link'));
   await assert.rejects(folders.transferDirectory(profile, 'download', path.join(root, 'with-link'), remote), /symbolic links/);
+  for (const item of folders.deletionEntries(remote, [
+    { name: 'new empty folder', kind: 'd' }, { name: 'zero', kind: '-' }, { name: 'link', kind: 'l' }
+  ], true)) await folders.deleteRemoteEntry(profile, item.path, item.kind);
+  for (const name of ['new empty folder', 'zero', 'link']) await assert.rejects(fs.lstat(path.join(remote, name)), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(remote, '.hidden'), 'utf8'), 'hidden');
+  assert.equal(await fs.readFile(keep, 'utf8'), 'keep');
+  // Exercise real SFTP renames for files and nonempty folders, including quotes.
+  await folders.createRemoteFolder(profile, remote, 'move destination');
+  for (const item of folders.moveEntriesPlan(remote, path.join(remote, 'move destination'), [
+    { name: 'nested', kind: 'd' }, { name: '.hidden', kind: '-' }
+  ], true)) await folders.moveRemoteEntry(profile, item.source, item.destination, item.kind);
+  await assert.rejects(fs.lstat(path.join(remote, 'nested')), { code: 'ENOENT' });
+  await assert.rejects(fs.lstat(path.join(remote, '.hidden')), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(remote, 'move destination', 'nested', 'quoted " file.txt'), 'utf8'), 'contents');
+  await fs.writeFile(path.join(remote, '.hidden'), 'new contents');
+  await assert.rejects(folders.moveRemoteEntry(profile, path.join(remote, '.hidden'), path.join(remote, 'move destination', '.hidden'), '-'), /already exists/);
+  assert.equal(await fs.readFile(path.join(remote, '.hidden'), 'utf8'), 'new contents');
+  assert.equal(await fs.readFile(path.join(remote, 'move destination', '.hidden'), 'utf8'), 'hidden');
   await folders.deleteRemoteFolder(profile, remote);
   assert.equal(await fs.readFile(keep, 'utf8'), 'keep');
   assert.deepEqual((await fs.readdir(root)).sort(), ['copy', 'keep', 'source']);
@@ -226,9 +256,18 @@ function actionHarness() {
     require(name) {
       if (name === 'electron') return { app: { setPath() {}, getPath: () => '/tmp', setName() {}, requestSingleInstanceLock: () => false, quit() {}, on() {} } };
       if (name === './folders.cjs') return { ...localRequire(name), ...Object.fromEntries(
-        ['createLocalFolder', 'createRemoteFolder', 'deleteLocalFolder', 'deleteRemoteFolder', 'transferDirectory'].map(method =>
-          [method, async (...args) => { controls.mutations.push({ method, args }); }])) };
+        ['createLocalFolder', 'createRemoteFolder', 'deleteLocalFolder', 'deleteRemoteFolder', 'deleteLocalEntry', 'deleteRemoteEntry', 'moveLocalEntry', 'moveRemoteEntry', 'transferDirectory'].map(method =>
+          [method, async (...args) => { controls.mutations.push({ method, args }); if (controls.failName && args.includes(controls.failName)) throw new Error('Permission denied'); }])) };
       if (name === './transport.cjs') return { ...localRequire(name), transferFile: async (...args) => controls.mutations.push({ method: 'transferFile', args }) };
+      if (name === './archives.cjs') return { ...localRequire(name), runRemoteArchive: async (...args) => {
+        controls.mutations.push({ method: 'runRemoteArchive', args });
+        if (controls.failArchive && args[1].includes(controls.failArchive)) throw new Error('Archive failed');
+        return { warnings: controls.archiveWarnings || [] };
+      }, runLocalArchive: async (...args) => {
+        controls.mutations.push({ method: 'runLocalArchive', args });
+        if (controls.failArchive && args[0].includes(controls.failArchive)) throw new Error('Archive failed');
+        return { warnings: controls.archiveWarnings || [] };
+      } };
       return localRequire(name);
     }
   };
@@ -273,4 +312,261 @@ test('remote folder creation and recursive transfer use the reviewed connection 
   assert.match(app.controls.reviews[1][1], /destination folder must not already exist/);
   await assert.rejects(app.actions.deleteFolder({ side: 'local', directory: '/' }), /filesystem root/);
   await assert.rejects(app.actions.createFolder({ side: 'local', directory: '/tmp', name: '..' }), /folder name/);
+});
+
+test('mixed deletion batches require one approval listing every path on each pane', async () => {
+  const entries = [{ name: 'folder', kind: 'd' }, { name: 'file.txt', kind: '-' }, { name: 'link', kind: 'l' }];
+  for (const side of ['local', 'remote']) {
+    const app = actionHarness();
+    const selection = { id: 'local:test', side, directory: '/test', entries };
+    assert.equal(await app.actions.deleteEntries(selection), false);
+    assert.equal(app.controls.reviews.length, 1);
+    assert.equal(app.controls.mutations.length, 0);
+    for (const item of entries) assert.ok(app.controls.reviews[0][1].includes('/test/' + item.name));
+    assert.equal(app.controls.reviews[0][3].approvalLabel, 'Delete 3 items');
+    app.controls.accepted = true;
+    const result = await app.actions.deleteEntries(selection);
+    assert.deepEqual(Array.from(result.deleted), entries.map(item => item.name));
+    assert.equal(result.errors.length, 0);
+    assert.equal(app.controls.reviews.length, 2);
+    assert.deepEqual(app.controls.mutations.map(call => call.method), Array(3).fill(side === 'local' ? 'deleteLocalEntry' : 'deleteRemoteEntry'));
+  }
+});
+
+test('batch deletion validates the entire selection before approval or mutation', async () => {
+  const app = actionHarness();
+  app.controls.accepted = true;
+  const valid = { name: 'keep', kind: '-' };
+  for (const side of ['local', 'remote']) {
+    for (const entries of [[], [valid, { name: '../outside', kind: 'd' }], [valid, { name: '/', kind: 'd' }], [valid, { name: 'fifo', kind: '?' }], [valid, valid]]) {
+      await assert.rejects(app.actions.deleteEntries({ id: 'local:test', side, directory: '/test', entries }));
+    }
+    await assert.rejects(app.actions.deleteEntries({ id: 'local:test', side, directory: '.', entries: [valid] }), /absolute/);
+  }
+  assert.equal(app.controls.reviews.length, 0);
+  assert.equal(app.controls.mutations.length, 0);
+});
+
+test('batch deletion reports individual failures and continues with the remaining approved items', async () => {
+  for (const side of ['local', 'remote']) {
+    const app = actionHarness();
+    app.controls.accepted = true;
+    app.controls.failName = '/test/denied';
+    const result = await app.actions.deleteEntries({ id: 'local:test', side, directory: '/test', entries: [
+      { name: 'first', kind: '-' }, { name: 'denied', kind: 'd' }, { name: 'last', kind: '-' }
+    ] });
+    assert.deepEqual(Array.from(result.deleted), ['first', 'last']);
+    assert.equal(result.errors.length, 1);
+    assert.equal(result.errors[0].name, 'denied');
+    assert.equal(result.errors[0].message, 'Permission denied');
+    assert.equal(app.controls.mutations.length, 3);
+  }
+});
+
+test('remote batch deletion rejects an SSH profile changed during approval', async () => {
+  const app = actionHarness();
+  app.controls.accepted = true;
+  app.controls.beforeReview = app.changeProfile;
+  await assert.rejects(app.actions.deleteEntries({ id: 'local:test', side: 'remote', directory: '/test', entries: [{ name: 'file', kind: '-' }] }), /SSH profile changed/);
+  assert.equal(app.controls.mutations.length, 0);
+});
+
+test('deletes local and remote files, nested folders, and links while keeping unselected items', async t => {
+  const app = await harness(t);
+  for (const base of [app.local, app.resolve('/')]) {
+    await tree(path.join(base, 'selected folder'));
+    await fs.writeFile(path.join(base, 'selected file.txt'), 'delete');
+    await fs.writeFile(path.join(base, 'unselected.txt'), 'keep');
+    await fs.symlink(path.join(base, 'unselected.txt'), path.join(base, 'selected link'));
+  }
+  const entries = [{ name: 'selected folder', kind: 'd' }, { name: 'selected file.txt', kind: '-' }, { name: 'selected link', kind: 'l' }];
+  for (const item of app.deletionEntries(app.local, entries)) await app.deleteLocalEntry(item.path, item.kind);
+  for (const item of app.deletionEntries('/', entries, true)) await app.deleteRemoteEntry({}, item.path, item.kind);
+  for (const base of [app.local, app.resolve('/')]) {
+    assert.deepEqual(await fs.readdir(base), ['unselected.txt']);
+    assert.equal(await fs.readFile(path.join(base, 'unselected.txt'), 'utf8'), 'keep');
+  }
+});
+
+test('entry deletion refuses changed file types and filesystem roots', async t => {
+  const app = await harness(t);
+  for (const base of [app.local, app.resolve('/')]) {
+    await fs.mkdir(path.join(base, 'folder'));
+    await fs.writeFile(path.join(base, 'file'), 'keep');
+    await fs.symlink(path.join(base, 'file'), path.join(base, 'link'));
+  }
+  for (const [name, kind] of [['folder', '-'], ['file', 'd'], ['link', '-'], ['file', 'l']]) {
+    await assert.rejects(app.deleteLocalEntry(path.join(app.local, name), kind));
+    await assert.rejects(app.deleteRemoteEntry({}, '/' + name, kind));
+  }
+  await assert.rejects(app.deleteLocalEntry('/', 'd'), /filesystem root/);
+  await assert.rejects(app.deleteRemoteEntry({}, '/', 'd'), /filesystem root/);
+  assert.equal(await fs.readFile(path.join(app.local, 'file'), 'utf8'), 'keep');
+  assert.equal(await fs.readFile(app.resolve('/file'), 'utf8'), 'keep');
+});
+
+test('remote archive creation and extraction require approval and reject changed SSH profiles', async () => {
+  const app = actionHarness();
+  const selection = { id: 'local:test', directory: '/srv', entries: [{ name: 'folder', kind: 'd' }], operation: 'create', archiveName: 'result.tar.gz' };
+  assert.equal(await app.actions.remoteArchive(selection), false);
+  assert.equal(app.controls.mutations.length, 0);
+  assert.match(app.controls.reviews[0][1], /\/srv\/result.tar.gz/);
+  assert.match(app.controls.reviews[0][1], /tar -zcvf/);
+  app.controls.accepted = true;
+  const result = await app.actions.remoteArchive(selection);
+  assert.deepEqual(Array.from(result.completed), ['result.tar.gz']);
+  assert.equal(app.controls.mutations[0].method, 'runRemoteArchive');
+  const extraction = { ...selection, operation: 'extract', entries: [{ name: 'one.tgz', kind: '-' }, { name: 'two.tar.gz', kind: '-' }] };
+  app.controls.failArchive = './one.tgz';
+  const extracted = await app.actions.remoteArchive(extraction);
+  assert.deepEqual(Array.from(extracted.completed), ['two.tar.gz']);
+  assert.equal(extracted.errors[0].name, 'one.tgz');
+  assert.match(app.controls.reviews[2][1], /Existing files may be replaced/);
+  app.controls.beforeReview = app.changeProfile;
+  await assert.rejects(app.actions.remoteArchive(selection), /SSH profile changed/);
+  assert.equal(app.controls.mutations.length, 3);
+});
+
+test('moves local and remote files and nonempty folders without leaving source copies', async t => {
+  const app = await harness(t);
+  for (const remote of [false, true]) {
+    const base = remote ? '/' : app.local;
+    const disk = remote ? app.resolve('/') : app.local;
+    await tree(path.join(disk, 'source folder'));
+    await fs.writeFile(path.join(disk, 'quoted " file.txt'), 'move me');
+    await fs.mkdir(path.join(disk, 'destination'));
+    const plan = app.moveEntriesPlan(base, path.join(base, 'destination'), [
+      { name: 'source folder', kind: 'd' }, { name: 'quoted " file.txt', kind: '-' }
+    ], remote);
+    for (const item of plan) {
+      if (remote) await app.moveRemoteEntry({}, item.source, item.destination, item.kind);
+      else await app.moveLocalEntry(item.source, item.destination, item.kind);
+    }
+    assert.deepEqual(await fs.readdir(disk), ['destination']);
+    await assertTree(path.join(disk, 'destination', 'source folder'));
+    assert.equal(await fs.readFile(path.join(disk, 'destination', 'quoted " file.txt'), 'utf8'), 'move me');
+  }
+});
+
+test('moves refuse destination conflicts, changed types and missing destination folders', async t => {
+  const app = await harness(t);
+  for (const remote of [false, true]) {
+    const base = remote ? '/' : app.local, disk = remote ? app.resolve('/') : app.local;
+    await fs.writeFile(path.join(disk, 'file'), 'source');
+    await fs.mkdir(path.join(disk, 'folder'));
+    await fs.mkdir(path.join(disk, 'destination'));
+    await fs.writeFile(path.join(disk, 'destination', 'file'), 'keep');
+    await fs.mkdir(path.join(disk, 'destination', 'folder'));
+    const move = (name, kind, destination = 'destination') => remote
+      ? app.moveRemoteEntry({}, path.join(base, name), path.join(base, destination, name), kind)
+      : app.moveLocalEntry(path.join(base, name), path.join(base, destination, name), kind);
+    await assert.rejects(move('file', '-'), /already exists/);
+    await assert.rejects(move('folder', 'd'), /already exists/);
+    await assert.rejects(move('file', 'd'), /type changed/);
+    await assert.rejects(move('folder', '-'), /type changed/);
+    await assert.rejects(move('file', '-', 'missing'));
+    assert.equal(await fs.readFile(path.join(disk, 'file'), 'utf8'), 'source');
+    assert.equal(await fs.readFile(path.join(disk, 'destination', 'file'), 'utf8'), 'keep');
+  }
+});
+
+test('move plans reject unsafe batches and self or descendant destinations before mutation', async () => {
+  const app = actionHarness();
+  const entry = { name: 'folder', kind: 'd' };
+  for (const side of ['local', 'remote']) {
+    const base = { side, id: 'local:test', directory: '/work', destination: '/destination', entries: [entry] };
+    for (const destination of ['/work', '/work/destination/..', '/work/folder', '/work/folder/child']) {
+      await assert.rejects(app.actions.moveEntries({ ...base, destination }), /already in|itself/);
+    }
+    for (const entries of [[], [entry, entry], [entry, { name: '../bad', kind: '-' }], [{ name: 'link', kind: 'l' }]]) {
+      await assert.rejects(app.actions.moveEntries({ ...base, entries }));
+    }
+    await assert.rejects(app.actions.moveEntries({ ...base, destination: '.' }), /absolute/);
+  }
+  assert.equal(app.controls.reviews.length, 0);
+  assert.equal(app.controls.mutations.length, 0);
+});
+
+test('local moves reject self targets through symbolic link aliases', async t => {
+  const app = await harness(t);
+  const source = path.join(app.local, 'source');
+  await tree(source);
+  const alias = path.join(app.local, 'alias');
+  await fs.symlink(path.join(source, 'nested'), alias);
+  await assert.rejects(app.moveLocalEntry(source, path.join(alias, 'source'), 'd'), /itself/);
+  await assertTree(source);
+});
+
+test('remote batch moves require one approval and refuse an SSH profile changed during approval', async () => {
+  const app = actionHarness();
+  const selection = { id: 'local:test', side: 'remote', directory: '/srv', destination: '/srv/destination',
+    entries: [{ name: 'folder', kind: 'd' }, { name: 'file.txt', kind: '-' }] };
+  assert.equal(await app.actions.moveEntries(selection), false);
+  assert.equal(app.controls.mutations.length, 0);
+  for (const item of selection.entries) {
+    assert.ok(app.controls.reviews[0][1].includes('/srv/' + item.name));
+    assert.ok(app.controls.reviews[0][1].includes('/srv/destination/' + item.name));
+  }
+  assert.equal(app.controls.reviews[0][3].approvalLabel, 'Move 2 items');
+  app.controls.accepted = true;
+  const result = await app.actions.moveEntries(selection);
+  assert.deepEqual(Array.from(result.moved), ['folder', 'file.txt']);
+  assert.equal(result.errors.length, 0);
+  app.controls.beforeReview = app.changeProfile;
+  await assert.rejects(app.actions.moveEntries(selection), /SSH profile changed/);
+  assert.equal(app.controls.mutations.length, 2);
+});
+
+test('batch moves report individual failures and continue moving remaining items', async () => {
+  for (const side of ['local', 'remote']) {
+    const app = actionHarness();
+    app.controls.accepted = true;
+    app.controls.failName = '/test/denied';
+    const result = await app.actions.moveEntries({ id: 'local:test', side, directory: '/test', destination: '/destination',
+      entries: [{ name: 'first', kind: '-' }, { name: 'denied', kind: 'd' }, { name: 'last', kind: '-' }] });
+    assert.deepEqual(Array.from(result.moved), ['first', 'last']);
+    assert.equal(result.errors[0].name, 'denied');
+    assert.equal(result.errors[0].message, 'Permission denied');
+    assert.equal(app.controls.mutations.length, 3);
+  }
+});
+
+test('local archive creation and batch extraction require confirmation without an SSH connection', async () => {
+  const app = actionHarness();
+  const selection = { directory: '/tmp/local', entries: [{ name: 'folder', kind: 'd' }, { name: 'file.txt', kind: '-' }], operation: 'create', archiveName: 'backup.tar.gz' };
+  assert.equal(await app.actions.localArchive(selection), false);
+  assert.equal(app.controls.mutations.length, 0);
+  assert.match(app.controls.reviews[0][0], /local tar.gz/);
+  assert.match(app.controls.reviews[0][1], /\/tmp\/local\/file.txt/);
+  app.controls.accepted = true;
+  const result = await app.actions.localArchive(selection);
+  assert.deepEqual(Array.from(result.completed), ['backup.tar.gz']);
+  assert.equal(result.errors.length, 0);
+  assert.equal(app.controls.mutations[0].method, 'runLocalArchive');
+  assert.ok(app.controls.reviews[1][1].includes(app.controls.mutations[0].args[0]));
+  app.controls.failArchive = './bad.tgz';
+  const extracted = await app.actions.localArchive({ directory: '/tmp/local', operation: 'extract', entries: [
+    { name: 'bad.tgz', kind: '-' }, { name: 'good.tar.gz', kind: '-' }
+  ] });
+  assert.deepEqual(Array.from(extracted.completed), ['good.tar.gz']);
+  assert.equal(extracted.errors[0].name, 'bad.tgz');
+  assert.equal(app.controls.mutations.length, 3);
+  assert.equal(app.controls.reviews.length, 3);
+  await assert.rejects(app.actions.localArchive({ ...selection, directory: '.' }), /absolute local/);
+  assert.equal(app.controls.reviews.length, 3);
+});
+
+test('local and remote archive actions return file-change warnings alongside successful completion', async () => {
+  for (const action of ['localArchive', 'remoteArchive']) {
+    const app = actionHarness();
+    app.controls.accepted = true;
+    app.controls.archiveWarnings = ['Archive created with warnings: sessions changed.'];
+    const result = await app.actions[action]({ id: 'local:test', directory: '/srv', operation: 'create',
+      entries: [{ name: 'sessions', kind: 'd' }], archiveName: 'backup.tar.gz' });
+    assert.deepEqual(Array.from(result.completed), ['backup.tar.gz']);
+    assert.equal(result.errors.length, 0);
+    assert.equal(result.warnings.length, 1);
+    assert.equal(result.warnings[0].name, 'backup.tar.gz');
+    assert.equal(result.warnings[0].message, app.controls.archiveWarnings[0]);
+  }
 });

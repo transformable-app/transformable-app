@@ -19,7 +19,9 @@ const { maxFileBytes, transferPassword, collectCredentials, encryptCredentials, 
 const { migrateBackups, backupTitle, backupList } = require('./server-backups.cjs');
 const { createRemoteControl, scriptVersion } = require('./remote-control.cjs');
 const { createRemoteChat } = require('./remote-chat.cjs');
-const { folderPath, childFolder, createLocalFolder, createRemoteFolder, deleteLocalFolder, deleteRemoteFolder, transferDirectory } = require('./folders.cjs');
+const { folderPath, childFolder, createLocalFolder, createRemoteFolder, deleteLocalFolder, deleteRemoteFolder,
+  deletionEntries, deleteLocalEntry, deleteRemoteEntry, moveEntriesPlan, moveLocalEntry, moveRemoteEntry, transferDirectory } = require('./folders.cjs');
+const { remoteArchivePlan, localArchivePlan, runRemoteArchive, runLocalArchive } = require('./archives.cjs');
 
 // Keep the existing state directory when changing the displayed app name.
 app.setPath('userData', app.getPath('userData'));
@@ -696,7 +698,7 @@ function startTerminal(id, { source, name, onOutput, owner: scopeOwner = owner, 
     stage = 'spawn-ssh';
     log(stage, { executable: '/usr/bin/ssh', platform: process.platform, arch: process.arch });
     // Pass password characters through verbatim, including a leading SSH escape character.
-    const args = [...profileArgs(profile), '-e', 'none', '-tt', profile.host, command];
+    const args = [...profileArgs(profile, { interactive: true }), '-e', 'none', '-tt', profile.host, command];
     terminal = pty.spawn('/usr/bin/ssh', args, {
       name: 'xterm-256color', cols: 90, rows: 24, cwd: app.getPath('home'), env: process.env
     });
@@ -1290,6 +1292,86 @@ const actions = {
       await deleteRemoteFolder(target.profile, directory, AbortSignal.timeout(300000));
     }
     return true;
+  },
+  deleteEntries: async ({ id, side, directory, entries }) => {
+    if (!['local', 'remote'].includes(side)) throw new Error('Invalid file pane.');
+    const items = deletionEntries(directory, entries, side === 'remote');
+    const target = side === 'remote' ? connection(id) : null;
+    const details = items.map(item => `${item.kind === 'd' ? 'Folder' : item.kind === 'l' ? 'Symbolic link' : 'File'}: ${item.path}`).join('\n')
+      + '\n\nPermanently delete these selected items. Folders include all files and subfolders inside them. Symbolic links are removed without deleting their targets. This cannot be undone.';
+    const options = { plainText: true, approvalLabel: `Delete ${items.length} ${items.length === 1 ? 'item' : 'items'}` };
+    const signal = AbortSignal.timeout(180000);
+    const accepted = target
+      ? await reviewServerAction(target, 'Delete selected items via SFTP', details, signal, options)
+      : await reviewScript('Delete selected local items?', details, signal, options);
+    if (!accepted) return false;
+    const deleted = [], errors = [];
+    for (const item of items) {
+      try {
+        if (target) {
+          if (connection(id, target.owner).profile !== target.profile) throw new Error('SSH profile changed. Review a new proposal.');
+          await deleteRemoteEntry(target.profile, item.path, item.kind, AbortSignal.timeout(300000));
+        } else await deleteLocalEntry(item.path, item.kind);
+        deleted.push(item.name);
+      } catch (error) { errors.push({ name: item.name, message: error.message }); }
+    }
+    return { deleted, errors };
+  },
+  moveEntries: async ({ id, side, directory, destination, entries }) => {
+    if (!['local', 'remote'].includes(side)) throw new Error('Invalid file pane.');
+    const items = moveEntriesPlan(directory, destination, entries, side === 'remote');
+    const target = side === 'remote' ? connection(id) : null;
+    if (target) {
+      const details = items.map(item => `${item.source}\n→ ${item.destination}`).join('\n\n')
+        + '\n\nMove the selected items. Folders include all their contents. Existing destination names are refused.';
+      if (!await reviewServerAction(target, 'Move selected items via SFTP', details, AbortSignal.timeout(180000),
+        { plainText: true, approvalLabel: `Move ${items.length} ${items.length === 1 ? 'item' : 'items'}` })) return false;
+    }
+    const moved = [], errors = [];
+    for (const item of items) {
+      try {
+        if (target) {
+          if (connection(id, target.owner).profile !== target.profile) throw new Error('SSH profile changed. Review a new proposal.');
+          await moveRemoteEntry(target.profile, item.source, item.destination, item.kind, AbortSignal.timeout(30000));
+        } else await moveLocalEntry(item.source, item.destination, item.kind);
+        moved.push(item.name);
+      } catch (error) { errors.push({ name: item.name, message: error.message }); }
+    }
+    return { moved, errors };
+  },
+  localArchive: async selection => {
+    const plan = localArchivePlan(selection);
+    const creating = plan.operation === 'create';
+    const details = plan.details + '\n\n' + plan.commands.map(command => command.source).join('\n');
+    if (!await reviewScript(creating ? 'Create a local tar.gz archive?' : 'Extract local tar.gz archives?', details,
+      AbortSignal.timeout(180000), { plainText: true, approvalLabel: creating ? 'Create archive' : 'Extract archives' })) return false;
+    const completed = [], errors = [], warnings = [];
+    for (const command of plan.commands) {
+      try {
+        const result = await runLocalArchive(command.source, AbortSignal.timeout(1800000));
+        for (const message of result?.warnings || []) warnings.push({ name: command.name, message });
+        completed.push(command.name);
+      } catch (error) { errors.push({ name: command.name, message: error.message }); }
+    }
+    return { completed, errors, warnings };
+  },
+  remoteArchive: async ({ id, ...selection }) => {
+    const plan = remoteArchivePlan(selection);
+    const target = connection(id);
+    const creating = plan.operation === 'create';
+    const details = plan.details + '\n\n' + plan.commands.map(command => command.source).join('\n');
+    if (!await reviewServerAction(target, creating ? 'Create a tar.gz archive' : 'Extract tar.gz archives', details,
+      AbortSignal.timeout(180000), { plainText: true, approvalLabel: creating ? 'Create archive' : 'Extract archives' })) return false;
+    const completed = [], errors = [], warnings = [];
+    for (const command of plan.commands) {
+      try {
+        if (connection(id, target.owner).profile !== target.profile) throw new Error('SSH profile changed. Review a new proposal.');
+        const result = await runRemoteArchive(target.profile, command.source, AbortSignal.timeout(1800000));
+        for (const message of result?.warnings || []) warnings.push({ name: command.name, message });
+        completed.push(command.name);
+      } catch (error) { errors.push({ name: command.name, message: error.message }); }
+    }
+    return { completed, errors, warnings };
   },
   detectLogs: ({ id }) => detectLogs(connection(id).profile),
   readLog: ({ id, file }) => readLogWithSudoFallback(connection(id), remotePath(file)),

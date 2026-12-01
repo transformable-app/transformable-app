@@ -1,0 +1,2 @@
+[   93599ms] [LOG] [vite] server connection lost. Polling for restart... @ http://127.0.0.1:5173/@vite/client:1078
+[   93600ms] [ERROR] Creating a worker from 'blob:http://127.0.0.1:5173/fbe54b67-105f-493d-ae45-e1f54a1f9de5' violates the following Content Security Policy directive: "script-src 'self'". Note that 'worker-src' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked. @ http://127.0.0.1:5173/@vite/client:1154

@@ -1,6 +1,6 @@
 import React, { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpFromLine, Box, Check, ChevronDown, Copy, FileCode2, FileText, Flame, Folder, HardDrive, KeyRound, LayoutDashboard, Layers3, ListX, MessageSquare, Plus, RotateCw, Search, Server, Settings, Square, Terminal as TerminalIcon, Trash2, TriangleAlert, X } from 'lucide-react';
+import { Activity, Archive, ArchiveRestore, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpFromLine, Box, Check, ChevronDown, Copy, FileCode2, FileText, Flame, Folder, HardDrive, Info, KeyRound, LayoutDashboard, Layers3, ListX, MessageSquare, Plus, RotateCw, Search, Server, Settings, Square, Terminal as TerminalIcon, Trash2, TriangleAlert, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { ChatContent, CodeBlock, TerminalOutput } from './ChatContent.jsx';
@@ -12,6 +12,8 @@ import { TerminalAction } from './TerminalAction.jsx';
 import { commandReplay } from './chatRetry.js';
 import { formatFileModified } from './fileDates.js';
 import { fileLocationKey, readFileLocations, rememberFileLocation } from './fileLocations.js';
+import { selectFile, selectedFileEntries, sortFileEntries } from './fileSelection.js';
+import { fileDropPlan } from './fileDrag.js';
 import { highlightTerminal } from './highlightTerminal.js';
 import { appThemes, getAppTheme } from './appThemes.js';
 import { TerminalThemeContext } from './TerminalThemeContext.js';
@@ -1087,7 +1089,7 @@ function LocalServerDialog({ close, server, profile, save, remove, removeOnly })
       <label>SSH port (optional)<input name="port" type="number" min="1" max="65535" defaultValue={profile?.port} disabled={saving}/></label>
       <SudoPasswordFields saved={profile?.hasSudoPassword} disabled={saving}/>
       <ServerPromptField profile={profile} disabled={saving}/>
-      <p>Saved on this device. The target must already be trusted in OpenSSH known hosts.</p>
+      <p>Saved on this device. Open Terminal to verify the host key and answer any SSH login prompts.</p>
     </>}
     {error && <div className="notice" role="alert">{error}</div>}
     <div className="local-server-actions">
@@ -1173,7 +1175,7 @@ function SettingsDialog({ type, close, openRemote, server, profile, light, theme
       <label>Port (optional with alias)<input name="port" type="number" min="1" max="65535" defaultValue={profile?.port} disabled={saving}/></label>
       <SudoPasswordFields saved={profile?.hasSudoPassword} disabled={saving}/>
       <ServerPromptField profile={profile} disabled={saving}/>
-      <p>The target must already be trusted in OpenSSH known hosts.</p>
+      <p>Open Terminal to verify the host key and answer any SSH login prompts.</p>
     </>)}
     {type === 'settings' && <div className="settings-columns">
       <div className="settings-fields">
@@ -1364,6 +1366,9 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
 }
 
 function Files({ server, locationKey, home, openLog }) {
+  const [showInfo, setShowInfo] = useState(() => localStorage.getItem('showFileInfo') !== 'false');
+  const infoId = useId();
+  useEffect(() => { localStorage.setItem('showFileInfo', String(showInfo)); }, [showInfo]);
   const [initialDirectories] = useState(() => readFileLocations(localStorage, locationKey, home));
   const [local, setLocal] = useState({directory: initialDirectories.local, entries: []});
   const [remote, setRemote] = useState({directory: initialDirectories.remote, entries: []});
@@ -1371,16 +1376,27 @@ function Files({ server, locationKey, home, openLog }) {
   const [errors, setErrors] = useState({});
   const [transfers, setTransfers] = useState([]);
   const [folderForm, setFolderForm] = useState(null);
+  const [archiveForm, setArchiveForm] = useState(null);
+  const [archiveStatus, setArchiveStatus] = useState({});
+  const [archiveWarnings, setArchiveWarnings] = useState({});
   const [working, setWorking] = useState({});
   const [refreshingRemote, setRefreshingRemote] = useState(false);
   const [localAccessDirectory, setLocalAccessDirectory] = useState(null);
   const [dropTarget, setDropTarget] = useState('');
+  const [moveStatus, setMoveStatus] = useState({});
+  const activeDrag = useRef(null);
+  const moving = useRef(new Set());
   const [split, setSplit] = useState(50);
   const splitRoot = useRef(null);
   const listRequests = useRef({ local: 0, remote: 0 });
   const directories = useRef({});
   directories.current = { local: local.directory, remote: remote.directory };
-  const selectedRemote = remote.entries.find(item => item.name === selection.remote);
+  const selected = { local: selectedFileEntries(local.entries, selection.local), remote: selectedFileEntries(remote.entries, selection.remote) };
+  const selectedRemote = selected.remote.length === 1 ? selected.remote[0] : null;
+  function select(side, name, modifiers) {
+    const entries = side === 'local' ? local.entries : remote.entries;
+    setSelection(old => ({ ...old, [side]: selectFile(entries, old[side], name, modifiers) }));
+  }
   async function list(side, directory, fallback) {
     const requestId = ++listRequests.current[side];
     try {
@@ -1389,7 +1405,7 @@ function Files({ server, locationKey, home, openLog }) {
       (side === 'local' ? setLocal : setRemote)(value);
       rememberFileLocation(localStorage, locationKey, side, value.directory);
       if (side === 'local') setLocalAccessDirectory(null);
-      setSelection(old => ({...old, [side]: ''})); setErrors(old => ({...old, [side]: ''}));
+      setSelection(old => ({...old, [side]: null})); setErrors(old => ({...old, [side]: ''}));
     } catch (error) {
       if (listRequests.current[side] !== requestId) return;
       if (side === 'local' && /permission denied|operation not permitted/i.test(error.message)) {
@@ -1424,43 +1440,77 @@ function Files({ server, locationKey, home, openLog }) {
       ? { ...item, status: event.status, percent: event.percent, speed: event.speed, file: event.file } : item));
   }), []);
   const join = (directory, name) => directory.replace(/\/$/, '') + '/' + name;
-  async function transfer(side, item, destination, source) {
-    if (!item || !['-', 'd'].includes(item.kind) || remote.directory === '.') return;
+  async function transfer(side, items, destination, source) {
+    if (remote.directory === '.') return;
     source ||= side === 'local' ? local.directory : remote.directory;
     destination ||= side === 'local' ? remote.directory : local.directory;
-    const { name, kind } = item;
-    const localPath = join(side === 'local' ? source : destination, name);
-    const remotePath = join(side === 'local' ? destination : source, name);
     const direction = side === 'local' ? 'upload' : 'download';
-    const id = makeId();
-    setTransfers(old => [{ id, name, status: 'Awaiting approval' }, ...old]);
-    let status;
-    try {
-      status = await request('transfer', { id: server.id, transferId: id, direction, local: localPath, remote: remotePath, kind })
-        ? 'Completed' : 'Canceled';
-    } catch (error) { status = /aborted/i.test(error.message) ? 'Canceled' : error.message; }
-    setTransfers(old => old.map(item => item.id === id ? {...item, status} : item));
-    if (status === 'Completed') {
+    const batch = items.filter(item => ['-', 'd'].includes(item.kind)).map(item => ({ ...item, id: makeId(), status: 'Queued' }));
+    setTransfers(old => [...batch, ...old]);
+    let completed = false;
+    for (const { id, name, kind } of batch) {
+      const localPath = join(side === 'local' ? source : destination, name);
+      const remotePath = join(side === 'local' ? destination : source, name);
+      setTransfers(old => old.map(item => item.id === id ? { ...item, status: 'Awaiting approval' } : item));
+      let status;
+      try {
+        status = await request('transfer', { id: server.id, transferId: id, direction, local: localPath, remote: remotePath, kind })
+          ? 'Completed' : 'Canceled';
+      } catch (error) { status = /aborted/i.test(error.message) ? 'Canceled' : error.message; }
+      setTransfers(old => old.map(item => item.id === id ? {...item, status} : item));
+      completed ||= status === 'Completed';
+    }
+    if (completed) {
       const targetSide = side === 'local' ? 'remote' : 'local';
       await list(targetSide, directories.current[targetSide]);
     }
   }
+  async function move(side, source, destination) {
+    if (working[side] || moving.current.has(side)) return;
+    moving.current.add(side);
+    setWorking(old => ({ ...old, [side]: true }));
+    setErrors(old => ({ ...old, [side]: '' }));
+    setMoveStatus(old => ({ ...old, [side]: 'Moving…' }));
+    try {
+      const result = await request('moveEntries', { id: server.id, side, directory: source.directory, destination,
+        entries: source.items.map(({ name, kind }) => ({ name, kind })) });
+      if (!result) { setMoveStatus(old => ({ ...old, [side]: '' })); return; }
+      await list(side, directories.current[side]);
+      setMoveStatus(old => ({ ...old, [side]: result.moved.length
+        ? `Moved ${result.moved.length} ${result.moved.length === 1 ? 'item' : 'items'}.` : '' }));
+      if (result.errors.length) setErrors(old => ({ ...old, [side]: result.errors.map(item => `${item.name}: ${item.message}`).join('\n') }));
+    } catch (error) {
+      await list(side, directories.current[side]);
+      setMoveStatus(old => ({ ...old, [side]: '' }));
+      setErrors(old => ({ ...old, [side]: error.message }));
+    } finally {
+      moving.current.delete(side);
+      setWorking(old => ({ ...old, [side]: false }));
+    }
+  }
   function dragOver(event, side, directory) {
-    const from = side === 'local' ? 'remote' : 'local';
-    if (directory === '.' || !event.dataTransfer.types.includes('application/x-transformable-' + from)) return;
-    event.preventDefault(); event.stopPropagation();
-    event.dataTransfer.dropEffect = 'copy';
-    setDropTarget(side + ':' + directory);
+    if (!['local', 'remote'].some(from => event.dataTransfer.types.includes('application/x-transformable-' + from))) return;
+    event.stopPropagation();
+    const plan = !working[side] && fileDropPlan(activeDrag.current, side, directory, server.id);
+    event.dataTransfer.dropEffect = plan?.operation || 'none';
+    if (plan) event.preventDefault();
+    setDropTarget(plan ? side + ':' + directory : '');
   }
   function drop(event, side, directory) {
     event.preventDefault(); event.stopPropagation(); setDropTarget('');
-    const from = side === 'local' ? 'remote' : 'local';
-    try {
-      const source = JSON.parse(event.dataTransfer.getData('application/x-transformable-' + from));
-      if (source.serverId === server.id && source.directory.startsWith('/') && source.name && !source.name.includes('/') && directory !== '.') {
-        transfer(from, source, directory, source.directory);
-      }
-    } catch { /* Ignore drops from other applications or panes. */ }
+    if (working[side]) return;
+    for (const from of ['local', 'remote']) {
+      const data = event.dataTransfer.getData('application/x-transformable-' + from);
+      if (!data) continue;
+      try {
+        const source = { ...JSON.parse(data), side: from };
+        const plan = fileDropPlan(source, side, directory, server.id);
+        if (plan?.operation === 'move') move(side, source, directory);
+        else if (plan?.operation === 'copy') transfer(from, source.items, directory, source.directory);
+      } catch { /* Ignore invalid drag data. */ }
+      break;
+    }
+    activeDrag.current = null;
   }
   async function createFolder(event) {
     event.preventDefault();
@@ -1474,12 +1524,42 @@ function Files({ server, locationKey, home, openLog }) {
     } catch (error) { setErrors(old => ({ ...old, [side]: error.message })); }
     finally { setWorking(old => ({ ...old, [side]: false })); }
   }
-  async function deleteFolder(side, item, directory) {
+  async function deleteSelected(side, directory) {
+    const entries = selected[side].map(({ name, kind }) => ({ name, kind }));
+    if (working[side] || !entries.length) return;
     setWorking(old => ({ ...old, [side]: true }));
+    setErrors(old => ({ ...old, [side]: '' }));
     try {
-      if (await request('deleteFolder', { id: server.id, side, directory: join(directory, item.name) })) await list(side, directories.current[side]);
+      const result = await request('deleteEntries', { id: server.id, side, directory, entries });
+      if (result) {
+        await list(side, directories.current[side]);
+        if (result.errors.length) setErrors(old => ({ ...old, [side]: result.errors.map(item => `${item.name}: ${item.message}`).join('\n') }));
+      }
     } catch (error) {
       await list(side, directories.current[side]);
+      setErrors(old => ({ ...old, [side]: error.message }));
+    } finally { setWorking(old => ({ ...old, [side]: false })); }
+  }
+  async function archiveSelected(side, operation, entries, directory, archiveName) {
+    if (working[side]) return;
+    setWorking(old => ({ ...old, [side]: true }));
+    setErrors(old => ({ ...old, [side]: '' }));
+    setArchiveWarnings(old => ({ ...old, [side]: [] }));
+    setArchiveStatus(old => ({ ...old, [side]: operation === 'create' ? 'Creating archive…' : 'Extracting archives…' }));
+    try {
+      const result = await request(side === 'local' ? 'localArchive' : 'remoteArchive', { id: server.id, operation, directory,
+        entries: entries.map(({ name, kind }) => ({ name, kind })), archiveName });
+      if (!result) { setArchiveStatus(old => ({ ...old, [side]: '' })); return; }
+      await list(side, directories.current[side]);
+      setArchiveWarnings(old => ({ ...old, [side]: result.warnings || [] }));
+      if (result.completed.length) {
+        if (operation === 'create') setArchiveForm(old => old?.side === side ? null : old);
+        setArchiveStatus(old => ({ ...old, [side]: operation === 'create' ? `Created ${result.completed[0]}.`
+          : `Extracted ${result.completed.length} ${result.completed.length === 1 ? 'archive' : 'archives'}.` }));
+      } else setArchiveStatus(old => ({ ...old, [side]: '' }));
+      if (result.errors.length) setErrors(old => ({ ...old, [side]: result.errors.map(item => `${item.name}: ${item.message}`).join('\n') }));
+    } catch (error) {
+      setArchiveStatus(old => ({ ...old, [side]: '' }));
       setErrors(old => ({ ...old, [side]: error.message }));
     } finally { setWorking(old => ({ ...old, [side]: false })); }
   }
@@ -1499,40 +1579,91 @@ function Files({ server, locationKey, home, openLog }) {
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(''); }}>
       <h3><Icon size={17}/> {title}</h3>
       <form className="path" key={data.directory} onSubmit={event => { event.preventDefault(); list(side, new FormData(event.currentTarget).get('path')); }}>
-        <button type="button" aria-label="Parent directory" onClick={() => list(side, data.directory.split('/').slice(0,-1).join('/') || '/')}><ArrowUp size={15}/></button>
+        <button type="button" aria-label="Parent directory"
+          className={dropTarget === side + ':' + (data.directory.split('/').slice(0,-1).join('/') || '/') ? 'file-drop-target' : ''}
+          onDragOver={event => dragOver(event, side, data.directory.split('/').slice(0,-1).join('/') || '/')}
+          onDrop={event => drop(event, side, data.directory.split('/').slice(0,-1).join('/') || '/')}
+          onClick={() => list(side, data.directory.split('/').slice(0,-1).join('/') || '/')}><ArrowUp size={15}/></button>
         <input aria-label={title + ' path'} name="path" defaultValue={data.directory}/><button>Go</button>
         {side === 'local' && <button type="button" onClick={chooseLocalFolder}>Choose folder</button>}
         {side === 'remote' && <button type="button" className="icon" aria-label="Refresh remote files" title="Refresh remote files"
           disabled={refreshingRemote} aria-busy={refreshingRemote} onClick={refreshRemote}><RotateCw size={15}/></button>}
       </form>
       <div className="file-pane-actions">
-        <button className="transfer" disabled={!data.entries.some(item => item.name === selection[side] && ['-', 'd'].includes(item.kind)) || remote.directory === '.'}
-          onClick={() => transfer(side, data.entries.find(item => item.name === selection[side]))}>{side === 'local' ? <ArrowUpFromLine size={15}/> : <ArrowDownToLine size={15}/>} {side === 'local' ? 'Upload →' : '← Download'}</button>
+        <button className="transfer" disabled={!selected[side].some(item => ['-', 'd'].includes(item.kind)) || remote.directory === '.'}
+          onClick={() => transfer(side, selected[side])}>{side === 'local' ? <ArrowUpFromLine size={15}/> : <ArrowDownToLine size={15}/>} {side === 'local' ? 'Upload →' : '← Download'}{selected[side].length > 1 && ` (${selected[side].filter(item => ['-', 'd'].includes(item.kind)).length})`}</button>
         <button className="transfer" disabled={working[side] || data.directory === '.'}
-          onClick={() => { setErrors(old => ({ ...old, [side]: '' })); setFolderForm({ side, directory: data.directory }); }}><Plus size={15}/> New folder</button>
-        <button className="transfer" disabled={working[side] || !data.entries.some(item => item.name === selection[side] && item.kind === 'd')}
-          onClick={() => deleteFolder(side, data.entries.find(item => item.name === selection[side]), data.directory)}><Trash2 size={15}/> Delete folder</button>
+          onClick={() => { setErrors(old => ({ ...old, [side]: '' })); setArchiveForm(old => old?.side === side ? null : old);
+            setFolderForm({ side, directory: data.directory }); }}><Plus size={15}/> New folder</button>
+        <button className="transfer" disabled={working[side] || data.directory === '.' || !selected[side].length || selected[side].some(item => !['-', 'd', 'l'].includes(item.kind))}
+          onClick={() => deleteSelected(side, data.directory)}><Trash2 size={15}/> {working[side] ? 'Working…' : `Delete selected${selected[side].length ? ` (${selected[side].length})` : ''}`}</button>
         {side === 'remote' && <button className="transfer" disabled={!selectedRemote || remote.directory === '.'}
           onClick={() => openLog(remote.directory.replace(/\/$/, '') + '/' + selectedRemote.name)}><FileText size={15}/> Open as log</button>}
+        <div className={'file-archive-actions' + (side === 'local' ? ' file-archive-actions-local' : '')}>
+          <button className="transfer" disabled={working[side] || data.directory === '.' || !selected[side].length || selected[side].some(item => !['-', 'd', 'l'].includes(item.kind))}
+            onClick={() => { setErrors(old => ({ ...old, [side]: '' })); setArchiveStatus(old => ({ ...old, [side]: '' })); setFolderForm(old => old?.side === side ? null : old);
+              setArchiveForm({ side, directory: data.directory, entries: selected[side], name: selected[side].length === 1 ? selected[side][0].name + '.tar.gz' : 'archive.tar.gz' });
+            }}><Archive size={15}/> Create .tar.gz</button>
+          <button className="transfer" disabled={working[side] || data.directory === '.' || !selected[side].length || selected[side].some(item => item.kind !== '-' || !/\.(tar\.gz|tgz)$/i.test(item.name))}
+            onClick={() => { setArchiveForm(old => old?.side === side ? null : old); archiveSelected(side, 'extract', selected[side], data.directory); }}><ArchiveRestore size={15}/> Extract .tar.gz</button>
+        <button type="button" className="transfer file-info-toggle" aria-expanded={showInfo}
+          aria-controls={`${infoId}-${side}`} onClick={() => setShowInfo(value => !value)}>
+          <Info size={15}/> {showInfo ? 'Hide info' : 'Show info'}
+        </button>
+        </div>
       </div>
+      {archiveForm?.side === side && archiveForm.directory === data.directory && <form className="new-folder" onSubmit={event => {
+        event.preventDefault(); archiveSelected(side, 'create', archiveForm.entries, archiveForm.directory, new FormData(event.currentTarget).get('archiveName'));
+      }}>
+        <input key={archiveForm.name} name="archiveName" aria-label="Archive name" defaultValue={archiveForm.name} placeholder="archive.tar.gz" autoFocus required disabled={working[side]}/>
+        <button disabled={working[side]}>{working[side] ? 'Creating…' : 'Create archive'}</button>
+        <button type="button" disabled={working[side]} onClick={() => setArchiveForm(null)} aria-label="Cancel archive creation"><X size={15}/></button>
+      </form>}
       {folderForm?.side === side && folderForm.directory === data.directory && <form className="new-folder" onSubmit={createFolder}>
         <input name="name" aria-label={title + ' new folder name'} placeholder="Folder name" autoFocus required disabled={working[side]}/>
         <button disabled={working[side]}>{working[side] ? 'Creating…' : 'Create'}</button>
         <button type="button" disabled={working[side]} onClick={() => setFolderForm(null)} aria-label="Cancel new folder"><X size={15}/></button>
       </form>}
-      <p className="file-hint">Drag files or folders to copy. Double-click a folder to open.</p>
+      <p id={`${infoId}-${side}`} className="file-hint" hidden={!showInfo}>Use checkboxes or ⌘/Ctrl-click to select multiple items. Shift-click selects a range. Drag into a folder or onto the parent arrow to move within a pane. Drag between panes to copy. Double-click a folder to open.</p>
       {errors[side] && <div className="notice" role="alert">{errors[side]}</div>}
-      <div className="file-list"><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>
-        {[...data.entries].sort((a,b) => Number(b.kind === 'd') - Number(a.kind === 'd') || a.name.localeCompare(b.name)).map(item => <tr key={item.name}
-          className={[selection[side] === item.name ? 'selected' : '', dropTarget === side + ':' + join(data.directory, item.name) ? 'file-drop-target' : ''].filter(Boolean).join(' ')}
-          onClick={() => setSelection(old => ({ ...old, [side]: item.name }))}
+      {moveStatus[side] && <p className="file-hint" role="status">{moveStatus[side]}</p>}
+      {(archiveStatus[side] || archiveWarnings[side]?.length > 0) && <div className="file-archive-feedback">
+        {archiveStatus[side] && <p className="file-hint" role="status">{archiveStatus[side]}</p>}
+        {archiveWarnings[side]?.map(item => <p className="file-hint file-archive-warning" role="status" key={item.name}>{item.name}: {item.message}</p>)}
+        <button type="button" className="icon file-feedback-dismiss" disabled={working[side]}
+          aria-label={`Clear ${side} archive messages`} title="Clear archive messages" onClick={() => {
+            setArchiveStatus(old => ({ ...old, [side]: '' }));
+            setArchiveWarnings(old => ({ ...old, [side]: [] }));
+          }}><X size={15}/></button>
+      </div>}
+      <div className="file-list" onKeyDown={event => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a') {
+          event.preventDefault();
+          setSelection(old => ({ ...old, [side]: { names: data.entries.map(item => item.name), anchor: sortFileEntries(data.entries)[0]?.name } }));
+        } else if (event.key === 'Escape') setSelection(old => ({ ...old, [side]: null }));
+      }}><table aria-label={title + ' files'}><thead><tr><th className="file-select"><input type="checkbox" aria-label={`Select all ${side} items`}
+        checked={data.entries.length > 0 && selected[side].length === data.entries.length}
+        ref={input => { if (input) input.indeterminate = selected[side].length > 0 && selected[side].length < data.entries.length; }}
+        onChange={event => {
+          const checked = event.target.checked;
+          setSelection(old => ({ ...old, [side]: checked ? { names: data.entries.map(item => item.name), anchor: sortFileEntries(data.entries)[0]?.name } : null }));
+        }}/></th><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>
+        {sortFileEntries(data.entries).map(item => <tr key={item.name} aria-selected={selection[side]?.names.includes(item.name) || false}
+          className={[selection[side]?.names.includes(item.name) ? 'selected' : '', dropTarget === side + ':' + join(data.directory, item.name) ? 'file-drop-target' : ''].filter(Boolean).join(' ')}
+          onClick={event => select(side, item.name, event)}
           onDragOver={item.kind === 'd' ? event => dragOver(event, side, join(data.directory, item.name)) : undefined}
           onDrop={item.kind === 'd' ? event => drop(event, side, join(data.directory, item.name)) : undefined}>
-          <td><button draggable={['-', 'd'].includes(item.kind)} onDragStart={event => {
-            event.dataTransfer.effectAllowed = 'copy';
-            event.dataTransfer.setData('application/x-transformable-' + side, JSON.stringify({ ...item, directory: data.directory, serverId: server.id }));
-            setSelection(old => ({ ...old, [side]: item.name }));
-          }} onDragEnd={() => setDropTarget('')}
+          <td className="file-select" onClick={event => event.stopPropagation()}><input type="checkbox" aria-label={`Select ${item.name}`}
+            checked={selection[side]?.names.includes(item.name) || false}
+            onChange={event => select(side, item.name, { toggle: true, shiftKey: event.nativeEvent.shiftKey })}/></td>
+          <td><button aria-pressed={selection[side]?.names.includes(item.name) || false} draggable={['-', 'd'].includes(item.kind)} onDragStart={event => {
+            const items = selection[side]?.names.includes(item.name) ? selected[side].filter(item => ['-', 'd'].includes(item.kind)) : [item];
+            const source = { side, items, directory: data.directory, serverId: server.id };
+            activeDrag.current = source;
+            event.dataTransfer.effectAllowed = 'copyMove';
+            event.dataTransfer.setData('application/x-transformable-' + side, JSON.stringify(source));
+            if (!selection[side]?.names.includes(item.name)) select(side, item.name);
+          }} onDragEnd={() => { activeDrag.current = null; setDropTarget(''); }}
           onDoubleClick={() => { if (item.kind === 'd') list(side, join(data.directory, item.name)); }}
           onKeyDown={event => { if (item.kind === 'd' && event.key === 'Enter') { event.preventDefault(); list(side, join(data.directory, item.name)); } }}>
             {item.kind === 'd' && <Folder size={15}/>} {item.name}</button></td>

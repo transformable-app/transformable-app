@@ -20,7 +20,7 @@ const bundledScripts = [
   'system-update-check.sh', 'fix-upgrades.sh', 'dist-upgrade.sh', 'apt-cache-cleanup.sh', 'runtime-security-check.sh',
   'docker-health-update-check.sh', 'disk-pressure.sh', 'tls-expiry.sh', 'service-triage.sh',
   'scheduled-job-health.sh', 'laravel-worker-health.sh', 'oom-report.sh',
-  'mysql-dump-all.sh', 'mongodb-dump.sh',
+  'mysql-dump-all.sh', 'mongodb-dump.sh', 'mongodb-installation.sh',
   'nginx-upgrade.sh', 'nginx-validate-reload.sh', 'laravel-worker-restart.sh', 'reboot-with-post-checks.sh'
 ].map(name => entry(name, readFileSync(path.join(__dirname, 'scripts', name), 'utf8'), 'saved'));
 const rebootScript = bundledScripts.find(script => script.name === 'reboot-with-post-checks.sh');

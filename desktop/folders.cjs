@@ -45,6 +45,97 @@ async function deleteRemoteFolder(profile, directory, signal) {
   await removeTree(profile, directory, signal);
 }
 
+function deletionEntries(directory, entries, remote = false) {
+  const paths = remote ? path.posix : path;
+  if (typeof directory !== 'string' || !paths.isAbsolute(directory)) throw new Error('Enter an absolute directory path.');
+  if (!Array.isArray(entries) || !entries.length) throw new Error('Select files or folders to delete.');
+  const seen = new Set();
+  return entries.map(item => {
+    if (!item || typeof item.name !== 'string' || !item.name || ['.', '..'].includes(item.name)
+      || /[/\\\x00-\x1f\x7f]/.test(item.name) || !['-', 'd', 'l'].includes(item.kind)) {
+      throw new Error('Select files, folders, or symbolic links with valid names.');
+    }
+    if (seen.has(item.name)) throw new Error('The deletion selection contains duplicate names.');
+    seen.add(item.name);
+    return { name: item.name, kind: item.kind, path: folderPath(paths.join(directory, item.name), remote) };
+  });
+}
+
+async function deleteLocalEntry(file, kind) {
+  file = folderPath(file);
+  if (kind === 'd') return deleteLocalFolder(file);
+  if (!['-', 'l'].includes(kind)) throw new Error('Unsupported file type.');
+  const stat = await fs.lstat(file);
+  if (kind === '-' ? !stat.isFile() : !stat.isSymbolicLink()) throw new Error('The selected item type changed. Refresh the file list.');
+  await fs.unlink(file);
+}
+
+async function deleteRemoteEntry(profile, file, kind, signal) {
+  file = folderPath(file, true);
+  if (kind === 'd') return deleteRemoteFolder(profile, file, signal);
+  if (!['-', 'l'].includes(kind)) throw new Error('Unsupported file type.');
+  if ((await remoteEntry(profile, file, signal))?.kind !== kind) throw new Error('The selected item type changed or it no longer exists. Refresh the file list.');
+  await remoteRemove(profile, file, false, signal);
+}
+
+function moveEntriesPlan(directory, destination, entries, remote = false) {
+  const paths = remote ? path.posix : path;
+  for (const value of [directory, destination]) {
+    if (typeof value !== 'string' || !paths.isAbsolute(value)) throw new Error('Enter an absolute directory path.');
+  }
+  directory = remote ? remotePath(directory) : paths.normalize(directory);
+  destination = remote ? remotePath(destination) : paths.normalize(destination);
+  if (!Array.isArray(entries) || !entries.length) throw new Error('Select files or folders to move.');
+  const seen = new Set();
+  return entries.map(item => {
+    if (!item || typeof item.name !== 'string' || !item.name || ['.', '..'].includes(item.name)
+      || /[/\\\x00-\x1f\x7f]/.test(item.name) || !['-', 'd'].includes(item.kind)) {
+      throw new Error('Select files or folders with valid names.');
+    }
+    if (seen.has(item.name)) throw new Error('The move selection contains duplicate names.');
+    seen.add(item.name);
+    const source = folderPath(paths.join(directory, item.name), remote);
+    if (directory === destination) throw new Error('The items are already in this folder.');
+    if (item.kind === 'd' && (destination === source || destination.startsWith(source + paths.sep))) {
+      throw new Error('A folder cannot be moved into itself or one of its subfolders.');
+    }
+    return { name: item.name, kind: item.kind, source, destination: childFolder(destination, item.name, remote) };
+  });
+}
+
+async function moveLocalEntry(source, destination, kind) {
+  source = folderPath(source);
+  destination = folderPath(destination);
+  const stat = await fs.lstat(source);
+  if (kind === 'd' ? !stat.isDirectory() : kind !== '-' || !stat.isFile()) {
+    throw new Error('The selected item type changed. Refresh the file list.');
+  }
+  const parent = await fs.realpath(path.dirname(destination));
+  const resolvedSource = await fs.realpath(source);
+  if (path.join(parent, path.basename(destination)) === resolvedSource) throw new Error('The item is already in this folder.');
+  if (kind === 'd' && (parent === resolvedSource || parent.startsWith(resolvedSource + path.sep))) {
+    throw new Error('A folder cannot be moved into itself or one of its subfolders.');
+  }
+  try {
+    await fs.lstat(destination);
+    throw new Error('The destination already exists. Choose another folder.');
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await fs.rename(source, destination);
+}
+
+async function moveRemoteEntry(profile, source, destination, kind, signal) {
+  source = folderPath(source, true);
+  destination = folderPath(destination, true);
+  // Validate paths again at execution, after any approval delay.
+  moveEntriesPlan(path.posix.dirname(source), path.posix.dirname(destination), [{ name: path.posix.basename(source), kind }], true);
+  if ((await remoteEntry(profile, source, signal))?.kind !== kind) {
+    throw new Error('The selected item type changed or it no longer exists. Refresh the file list.');
+  }
+  if (await remoteEntry(profile, destination, signal)) throw new Error('The destination already exists. Choose another folder.');
+  signal?.throwIfAborted();
+  await remoteRename(profile, source, destination, signal);
+}
+
 async function removeTree(profile, directory, signal) {
   signal?.throwIfAborted();
   const { entries } = await remoteList(profile, directory, signal);
@@ -143,4 +234,5 @@ async function transferDirectory(profile, direction, local, remote, { signal, on
   }
 }
 
-module.exports = { folderPath, childFolder, createLocalFolder, createRemoteFolder, deleteLocalFolder, deleteRemoteFolder, transferDirectory };
+module.exports = { folderPath, childFolder, createLocalFolder, createRemoteFolder, deleteLocalFolder, deleteRemoteFolder,
+  deletionEntries, deleteLocalEntry, deleteRemoteEntry, moveEntriesPlan, moveLocalEntry, moveRemoteEntry, transferDirectory };
