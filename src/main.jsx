@@ -477,8 +477,8 @@ function App() {
   }
   const loginAction = () => setModal('login');
   const addLocal = () => setModal('add-local');
-  const scriptRunner = (item, fleet = false) => <ScriptRunner key={owner} script={item}
-    servers={fleet ? fleetServers : servers} profiles={fleet ? fleetProfiles : profiles} fleet={fleet}
+  const scriptRunner = (item, parallelUpgrades = false) => <ScriptRunner key={owner} script={item}
+    servers={fleetServers} profiles={fleetProfiles} parallelUpgrades={parallelUpgrades}
     addLocal={addLocal} runs={scriptRuns} setRuns={setScriptRuns}
     updateRuns={runs} renderRunTerminal={renderRunTerminal}/>;
   function renderChats(items, serverId = '') {
@@ -602,7 +602,7 @@ function App() {
       {view === 'processes' && server && <ProcessMonitor key={JSON.stringify([project, server.ip_address, profiles[project]])}
         serverId={project} configured={configured} openSettings={openConnectionSettings}
         request={request} subscribe={bridge?.subscribe}/>}
-      {view === 'fleet' && <section className="fleet fleet-scripts">
+      {view === 'fleet' && <section className="fleet fleet-scripts script-target-layout">
         <div className="script-target-toolbar">
           <label>Script <select value={fleetScript?.id || ''} onChange={event => setFleetScriptId(event.target.value)}>
             {scripts.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -763,7 +763,7 @@ function ScriptView({ script, sourceLimit, onSave, onDelete, onCancel, runner })
     catch (error) { setError(error.message); }
     finally { setBusy(false); }
   }
-  return <section className={'script-view' + (draft ? ' editing' : '')}>
+  return <section className={'script-view script-target-layout' + (draft ? ' editing' : '')}>
     <div className="script-heading">
       <h1>{creating ? 'New script' : script.name}</h1>
     </div>
@@ -793,7 +793,7 @@ function ScriptView({ script, sourceLimit, onSave, onDelete, onCancel, runner })
   </section>;
 }
 
-function ScriptRunner({ script, servers, profiles, fleet, addLocal, runs, setRuns, updateRuns, renderRunTerminal }) {
+function ScriptRunner({ script, servers, profiles, parallelUpgrades, addLocal, runs, setRuns, updateRuns, renderRunTerminal }) {
   const [selected, setSelected] = useState([]);
   const [filter, setFilter] = useState('');
   const [preflightChoice, setPreflightChoice] = useState(null);
@@ -804,20 +804,19 @@ function ScriptRunner({ script, servers, profiles, fleet, addLocal, runs, setRun
   const eligible = item => profiles[item.id]?.inventoryAddress === item.ip_address && Boolean(profiles[item.id]);
   const targets = servers.filter(item => eligible(item) && selected.includes(item.id));
   const visible = servers.filter(item => (item.title + ' ' + (item.group || '')).toLowerCase().includes(filter.trim().toLowerCase()));
-  const groups = fleet ? [...new Set(visible.map(item => item.owner || ''))] : [''];
+  const groups = Map.groupBy(visible, item => item.owner || '');
   const selectable = visible.filter(eligible);
   async function start(event) {
     event.preventDefault();
     const runId = makeId();
     const rows = targets.map(({ id, serverId, owner, title, group }) => ({ id, serverId: serverId || id, owner,
-      title: fleet && group ? group + ' · ' + title : title, status: 'Queued' }));
+      title: group ? group + ' · ' + title : title, status: 'Queued' }));
     setRuns(old => ({ ...old, [runId]: { id: runId, scriptId: script.id, pending: true, rows } }));
     let message = '';
     try {
-      const ids = targets.map(item => item.id);
-      const scope = fleet ? { targets: targets.map(item => ({ id: item.serverId || item.id, owner: item.owner || '' })) } : {};
-      if (upgrade) await request('batch', { ids, ...scope, parallel: fleet });
-      else if (!await request('runScripts', { id: script.id, revision: script.revision, serverIds: ids, ...scope, runId, preflightEnabled })) {
+      const refs = targets.map(item => ({ id: item.serverId || item.id, owner: item.owner || '' }));
+      if (upgrade) await request('batch', { targets: refs, parallel: parallelUpgrades });
+      else if (!await request('runScripts', { id: script.id, revision: script.revision, targets: refs, runId, preflightEnabled })) {
         message = 'Run canceled.';
       } else setPreflightChoice(choice => choice?.script === script ? null : choice);
     } catch (error) { message = error.message; }
@@ -836,14 +835,17 @@ function ScriptRunner({ script, servers, profiles, fleet, addLocal, runs, setRun
           <button type="button" className="nav" disabled={!selected.length || run?.pending} onClick={() => setSelected([])}>Clear</button>
         </div>
         <div className="script-targets" role="group" aria-label="Servers">
-          {groups.map(scopeOwner => <section key={scopeOwner} aria-label={fleet ? (visible.find(item => (item.owner || '') === scopeOwner)?.group || 'Local') + ' servers' : undefined}>
-            {fleet && <h3 className="script-target-group">{visible.find(item => (item.owner || '') === scopeOwner)?.group || 'Local'}</h3>}
-            {visible.filter(item => !fleet || (item.owner || '') === scopeOwner).map(item => <label key={item.id}>
-            <input type="checkbox" checked={eligible(item) && selected.includes(item.id)} disabled={!eligible(item) || run?.pending}
-              onChange={event => setSelected(old => event.target.checked ? [...old, item.id] : old.filter(id => id !== item.id))}/>
-            <span>{item.title}</span><small>{eligible(item) ? profiles[item.id].host : 'SSH setup required'}</small>
-          </label>)}
-          </section>)}
+          {Array.from(groups, ([scopeOwner, items]) => {
+            const name = items[0].group || 'Local';
+            return <section key={scopeOwner} aria-label={name + ' servers'}>
+              <h3 className="script-target-group">{name}</h3>
+              {items.map(item => <label key={item.id}>
+                <input type="checkbox" checked={eligible(item) && selected.includes(item.id)} disabled={!eligible(item) || run?.pending}
+                  onChange={event => setSelected(old => event.target.checked ? [...old, item.id] : old.filter(id => id !== item.id))}/>
+                <span>{item.title}</span><small>{eligible(item) ? profiles[item.id].host : 'SSH setup required'}</small>
+              </label>)}
+            </section>;
+          })}
           {!visible.length && <p className="muted">No matching servers.</p>}
         </div>
         {preflight && <PreflightOption plan={preflight} enabled={preflightEnabled} disabled={run?.pending}

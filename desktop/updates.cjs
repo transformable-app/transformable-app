@@ -22,16 +22,38 @@ const recipe = preflight + `
 as_admin() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
+install_upgrades() {
+  apt_binary=$1
+  shift
+  as_admin /usr/bin/env NEEDRESTART_MODE=a UCF_FORCE_CONFFOLD=1 \\
+    "DEBCONF_DB_OVERRIDE=File{$restart_answers readonly:true}" \\
+    "$apt_binary" -y -o DPkg::Lock::Timeout=30 \\
+    -o Dpkg::Options::=--force-confold "$@"
+}
 echo '@phase Refreshing indexes'
 as_admin /usr/bin/apt-get -o DPkg::Lock::Timeout=30 -o APT::Update::Error-Mode=any update
 echo '@phase Checking proposed changes'
 as_admin /usr/bin/apt-get -s upgrade
+
+# Answer the library package restart question for this run only.
+restart_answers=$(mktemp /tmp/transformable-restarts.XXXXXXXX)
+trap 'rm -f -- "$restart_answers"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$restart_answers" <<'EOF'
+Name: libraries/restart-without-asking
+Template: libraries/restart-without-asking
+Value: true
+Owners: libc6
+Flags: seen
+
+EOF
+
 echo '@phase Installing'
-as_admin /usr/bin/apt-get -y -o DPkg::Lock::Timeout=30 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade
+install_upgrades /usr/bin/apt-get upgrade
 echo 'Checking proposed full upgrade changes'
 as_admin /usr/bin/apt -s full-upgrade
 echo 'Installing full upgrades'
-as_admin /usr/bin/apt -y -o DPkg::Lock::Timeout=30 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+install_upgrades /usr/bin/apt full-upgrade
 echo '@phase Verifying'
 audit=$(dpkg --audit)
 [ -z "$audit" ] || { printf '%s\\n' "$audit"; exit 21; }

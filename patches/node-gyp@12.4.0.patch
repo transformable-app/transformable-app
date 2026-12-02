@@ -1,0 +1,55 @@
+diff --git a/lib/install.js b/lib/install.js
+index 3580cdd003b210dd1a93baa759c7cddb05e8c79d..9cae8c19b6b071f0b9bfc3d9a37e4c58f6279125 100644
+--- a/lib/install.js
++++ b/lib/install.js
+@@ -207,15 +207,8 @@ async function install (gyp, argv) {
+ 
+     try {
+       if (shouldDownloadTarball) {
+-        if (tarPath) {
+-          await tar.extract({
+-            file: tarPath,
+-            strip: 1,
+-            filter: isValid,
+-            onwarn,
+-            cwd: tarExtractDir
+-          })
+-        } else {
++        const archivePath = tarPath || path.join(tarExtractDir, '.node-headers.tar.gz')
++        if (!tarPath) {
+           try {
+             const res = await download(gyp, release.tarballUrl)
+ 
+@@ -231,12 +224,7 @@ async function install (gyp, argv) {
+                 contentShasums[filename] = checksum
+                 log.verbose('content checksum', filename, checksum)
+               }),
+-              tar.extract({
+-                strip: 1,
+-                cwd: tarExtractDir,
+-                filter: isValid,
+-                onwarn
+-              })
++              createWriteStream(archivePath)
+             )
+           } catch (err) {
+           // something went wrong downloading the tarball?
+@@ -249,6 +237,18 @@ async function install (gyp, argv) {
+           }
+         }
+ 
++        await tar.extract({
++          file: archivePath,
++          strip: 1,
++          filter: isValid,
++          onwarn,
++          cwd: tarExtractDir
++        })
++
++        if (!tarPath) {
++          await fs.unlink(archivePath)
++        }
++
+         // invoked after the tarball has finished being extracted
+         if (extractErrors || extractCount === 0) {
+           throw new Error('There was a fatal problem while downloading/extracting the tarball')
