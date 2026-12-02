@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { profileArgs, remoteList, remotePath, ssh, readRemote, remoteMetadata, transferFile, withTemp } = require('./transport.cjs');
 const updates = require('./updates.cjs');
+const { checkAppUpdate } = require('./app-update.cjs');
 const { updateScripts, suggestedScript, library, sourceLimit, rebootScript, scriptPreflight } = require('./scripts.cjs');
 const { checkScriptPreflight } = require('./script-preflight.cjs');
 const { reboot } = require('./reboot.cjs');
@@ -53,6 +54,7 @@ let credentialTransferPending = false;
 let remoteControl;
 let remoteChat;
 let remoteControlError = '';
+let appUpdate = null;
 const runningScriptTargets = new Map();
 const remoteScriptTargets = new Set();
 function remoteService() {
@@ -62,6 +64,16 @@ function remoteService() {
 const publish = (type, data) => {
   if (window && !window.isDestroyed()) window.webContents.send('desktop:event', { type, ...data });
 };
+async function refreshAppUpdate() {
+  try {
+    const update = await checkAppUpdate(app.getVersion());
+    if (update?.url === appUpdate?.url) return;
+    appUpdate = update;
+    publish('appUpdate', { update });
+  } catch (error) {
+    console.warn('App update check:', error.message);
+  }
+}
 function save() {
   fs.writeFileSync(storage + '.tmp', JSON.stringify(state), { mode: 0o600 });
   fs.renameSync(storage + '.tmp', storage);
@@ -945,7 +957,7 @@ const actions = {
       home: app.getPath('home'), chats: state.chats, scripts: scriptList(), scriptSourceLimit: sourceLimit,
       apiOrigin: state.apiOrigin ?? defaultOrigin, defaultOrigin, dashboard, local: localInventory(), runs: runHistory(),
       account: accountInventory(), signedIn: Boolean(token), companyName, loginNotice: token ? undefined : loginNotice,
-      modelSettings: modelSettings()
+      modelSettings: modelSettings(), appUpdate
     };
   },
   login: async ({ email, password, forgeKey, instance, host, rememberMe }) => {
@@ -1820,7 +1832,12 @@ else app.whenReady().then(() => {
     guest.on('will-navigate', keepOnDashboard);
     guest.on('will-redirect', keepOnDashboard);
   });
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (url === appUpdate?.url) {
+      shell.openExternal(url).catch(() => dialog.showErrorBox('Could not open GitHub', `Open ${url} in your browser.`));
+    }
+    return { action: 'deny' };
+  });
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   window.on('close', event => {
@@ -1841,6 +1858,11 @@ else app.whenReady().then(() => {
         setTimeout(() => app.exit(0), 300);
       } catch (error) { console.error(error); app.exit(1); }
     });
+  } else if (app.isPackaged) {
+    void refreshAppUpdate();
+    const timer = setInterval(refreshAppUpdate, 60 * 60 * 1000);
+    timer.unref();
+    window.once('closed', () => clearInterval(timer));
   }
 });
 app.on('window-all-closed', () => app.quit());

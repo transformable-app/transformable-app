@@ -71,6 +71,8 @@ function App() {
   const [modal, setModal] = useState('');
   const [settingsServerId, setSettingsServerId] = useState('');
   const [error, setError] = useState('');
+  const [appUpdate, setAppUpdate] = useState(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState(() => localStorage.getItem('dismissedAppUpdate'));
   const [home, setHome] = useState('/');
   const [desktopBusy, setBusy] = useState({});
   const busy = { ...desktopBusy, ...Object.fromEntries(chats.filter(chat => chat.remote &&
@@ -178,6 +180,7 @@ function App() {
   const showError = error => setError(error.message || String(error));
   useEffect(() => {
     if (!bridge) return;
+    let receivedAppUpdate = false;
     request('initialize').then(result => {
       setHome(result.home);
       setChats(result.chats);
@@ -193,9 +196,14 @@ function App() {
       setDefaultOrigin(result.defaultOrigin);
       setModelSettings(result.modelSettings);
       setDashboard(result.dashboard);
+      if (!receivedAppUpdate) setAppUpdate(result.appUpdate);
       setReady(true);
     }).catch(showError);
     return bridge.subscribe(event => {
+      if (event.type === 'appUpdate') {
+        receivedAppUpdate = true;
+        setAppUpdate(event.update);
+      }
       if (event.type === 'accountInventory') applyAccountInventory(event);
       if (event.type === 'runs') setRuns(event.runs);
       if (event.type === 'scripts') setScripts(event.scripts);
@@ -573,6 +581,14 @@ function App() {
             aria-label={server.local ? 'Edit local server' : 'SSH connection settings'} onClick={openConnectionSettings}><Settings size={16}/></button>
         </nav>}
       </header>
+      {appUpdate && appUpdate.version !== dismissedUpdate && <div className="notice app-update-notice">
+        <span role="status">Transformable <strong>{appUpdate.version}</strong> is available.</span>
+        <a href={appUpdate.url} target="_blank" rel="noopener noreferrer"><ArrowDownToLine size={15} aria-hidden="true"/> Download from GitHub</a>
+        <button className="icon" type="button" aria-label="Dismiss update notification" onClick={() => {
+          localStorage.setItem('dismissedAppUpdate', appUpdate.version);
+          setDismissedUpdate(appUpdate.version);
+        }}><X size={15} aria-hidden="true"/></button>
+      </div>}
       {error && <div className="notice" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={15}/></button></div>}
       {dashboardOpened && <Dashboard key={dashboardRevision} {...dashboard} visible={inDashboard}/>}
       {view === 'chat' && <Chat key={chatId || project || 'general'} thread={thread} server={server} busy={busy[chatId]}
