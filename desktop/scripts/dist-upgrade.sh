@@ -31,7 +31,6 @@ as_admin() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
-check_reboot
 check_packages
 # The release upgrader also checks the space required for its actual package plan.
 for target in / /var /boot; do
@@ -48,6 +47,16 @@ done
 printf 'Current release: Ubuntu %s\n' "$previous_version"
 echo 'Refreshing package indexes...'
 as_admin /usr/bin/apt-get -o DPkg::Lock::Timeout=30 -o APT::Update::Error-Mode=any update
+
+# Finish current-release package updates even when a reboot is already pending.
+echo 'Updating the current release. Review the proposed package changes in this terminal.'
+as_admin /usr/bin/apt-get -o DPkg::Lock::Timeout=30 \
+  -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade
+as_admin /usr/bin/apt-get check
+check_packages
+# Ubuntu release changes still require the pending reboot to be completed first.
+check_reboot
+
 if ! command -v do-release-upgrade >/dev/null 2>&1; then
   echo 'Installing the Ubuntu release upgrader...'
   as_admin /usr/bin/apt-get -o DPkg::Lock::Timeout=30 install ubuntu-release-upgrader-core
@@ -59,13 +68,9 @@ if ! as_admin /usr/bin/do-release-upgrade --check-dist-upgrade-only; then
   exit 20
 fi
 
-echo 'Updating the current release. Review the proposed package changes in this terminal.'
-as_admin /usr/bin/apt-get -o DPkg::Lock::Timeout=30 \
-  -o APT::Get::Always-Include-Phased-Updates=true dist-upgrade
-as_admin /usr/bin/apt-get check
+# Installing the release upgrader may itself change package and reboot state.
 check_packages
 check_reboot
-
 echo 'Starting the release upgrade. Stay in this terminal and answer the upgrade prompts.'
 # Let Ubuntu select a supported upgrade path. Do not force development releases,
 # rewrite repository codenames, or automatically accept configuration/reboot prompts.

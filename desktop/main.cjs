@@ -1454,7 +1454,9 @@ const actions = {
     startRunTerminal(target.item, command.source, command.name, { owner: target.owner, runId: target.runId });
   },
   terminalReboot: async payload => {
-    const target = terminalConnection(payload);
+    const resolve = () => payload.terminalId ? terminalConnection(payload)
+      : { ...connection(payload.id, payload.owner ?? owner), runId: payload.runId };
+    const target = resolve();
     const { response } = await dialog.showMessageBox(window, {
       type: 'warning',
       message: `Reboot ${targetName(target)}?`,
@@ -1464,7 +1466,7 @@ const actions = {
       cancelId: 0
     });
     if (response !== 1) return;
-    if (!sameConnection(target.profile, terminalConnection(payload).profile)) {
+    if (!sameConnection(target.profile, resolve().profile)) {
       throw new Error('The SSH profile changed. Review the reboot again.');
     }
     startRunTerminal(target.item, 'sudo reboot', 'sudo reboot', { owner: target.owner, runId: target.runId });

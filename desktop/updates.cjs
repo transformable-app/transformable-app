@@ -6,7 +6,9 @@ set -eu
 . /etc/os-release
 [ "$ID" = ubuntu ] || { echo 'Ubuntu required'; exit 20; }
 case "$VERSION_ID" in 22.04|24.04|26.04) ;; *) echo 'Unsupported Ubuntu release'; exit 20;; esac
-[ ! -e /run/reboot-required ] || { echo 'Reboot required before updates'; exit 20; }
+if [ -e /run/reboot-required ] || [ -e /run/reboot-required.pkgs ]; then
+  echo 'Reboot pending. Available package updates will run before rebooting.'
+fi
 [ -z "$(dpkg --audit)" ] || { echo 'Package database needs attention'; exit 20; }
 for target in / /var /boot; do
   available=$(df -Pk "$target" | awk 'NR==2 {print $4}')
@@ -58,7 +60,10 @@ echo '@phase Verifying'
 audit=$(dpkg --audit)
 [ -z "$audit" ] || { printf '%s\\n' "$audit"; exit 21; }
 apt list --upgradable
-[ ! -e /run/reboot-required ] || exit 10
+if [ -e /run/reboot-required ] || [ -e /run/reboot-required.pkgs ]; then
+  echo 'Package upgrades completed. Reboot required.'
+  exit 10
+fi
 `;
 
 function probe(profile) {

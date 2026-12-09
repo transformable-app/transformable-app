@@ -164,12 +164,20 @@ function App() {
     setProject(serverId);
     setView('terminal');
   }
-  function renderRunTerminal(runId, serverId, scopeOwner = owner) {
+  function renderRunTerminal(runId, serverId, scopeOwner = owner, status = '', output = '') {
     const session = sessions.find(run => run.runId === runId && run.serverId === serverId
       && (isLocalId(serverId) || (run.owner ?? owner) === scopeOwner));
-    return session && <button type="button" className="nav run-terminal-link" onClick={() => openRunTerminal(session)}>
-      <TerminalIcon size={15}/> Open terminal for {session.title}
-    </button>;
+    const rebootRequired = status === 'Reboot required' ||
+      (status.startsWith('Blocked') && /\breboot (?:is )?required\b/i.test(output));
+    return <>
+      {session && <button type="button" className="nav run-terminal-link" onClick={() => openRunTerminal(session)}>
+        <TerminalIcon size={15}/> Open terminal for {session.title}
+      </button>}
+      {rebootRequired && <button type="button" className="nav run-terminal-link" onClick={() =>
+        request('terminalReboot', { id: serverId, owner: scopeOwner, runId }).catch(showError)}>
+        <RotateCw size={15}/> Reboot server
+      </button>}
+    </>;
   }
   const inScripts = view === 'scripts' || view === 'new-script';
   const inDashboard = view === 'dashboard';
@@ -885,7 +893,7 @@ function ScriptRunner({ script, servers, profiles, parallelUpgrades, addLocal, r
           <summary>{row.title}<span role="status">{row.status}</span></summary>
           {row.output && <TerminalOutput source={row.output}/>}
         </details>
-        {renderRunTerminal(run.id, row.serverId || row.id, row.owner)}
+        {renderRunTerminal(run.id, row.serverId || row.id, row.owner, row.status, row.output)}
       </div>)}
     </div>}
   </form>;
@@ -1747,7 +1755,7 @@ function UpdateRunHistory({ runs, project, projectOwner, renderRunTerminal }) {
         const key = run.id + (row.key || row.id);
         return <div key={key}>
           <button type="button" className={logs.includes(key) ? 'selected' : ''} onClick={() => setLogs(old => old.includes(key) ? old.filter(id => id !== key) : [...old,key])}>{row.title}<span>{row.phase}</span></button>
-          {renderRunTerminal(run.id, row.id, row.owner)}
+          {renderRunTerminal(run.id, row.id, row.owner, row.phase, row.log)}
         </div>;
       })}</div>
       <div className="logs">{run.rows.filter(row => matches(row) && logs.includes(run.id + (row.key || row.id))).map(row => <div key={row.key || row.id}><b>{row.title}</b><TerminalOutput source={row.log || 'Waiting for output…'}/></div>)}</div>

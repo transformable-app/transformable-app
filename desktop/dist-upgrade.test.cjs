@@ -26,6 +26,7 @@ function fakeCommand() {
     if (scenario === 'index-error' && args.includes('update')) process.exit(100);
     if (args.includes('install') && args.includes('ubuntu-release-upgrader-core')) {
       fs.symlinkSync(path.join(root, 'bin', 'dispatch'), path.join(root, 'bin', 'do-release-upgrade'));
+      if (scenario === 'missing-tool-reboot') fs.writeFileSync(path.join(root, 'reboot-required'), '');
     }
     if (args.includes('dist-upgrade')) {
       if (scenario === 'package-error') process.exit(100);
@@ -53,13 +54,15 @@ function run(t, scenario = '', preflight = false) {
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(root, 'os-release'),
     `ID=${scenario === 'unsupported' ? 'debian' : 'ubuntu'}\nVERSION_ID=24.04\n`);
-  if (scenario === 'reboot') fs.writeFileSync(path.join(root, 'reboot-required'), '');
+  if (scenario === 'reboot' || scenario === 'reboot-pkgs') {
+    fs.writeFileSync(path.join(root, scenario === 'reboot' ? 'reboot-required' : 'reboot-required.pkgs'), '');
+  }
   const log = path.join(root, 'commands');
   fs.writeFileSync(log, '');
   const dispatch = path.join(bin, 'dispatch');
   fs.writeFileSync(dispatch, `#!${process.execPath}\n(${fakeCommand.toString()})();\n`, { mode: 0o755 });
   for (const name of ['id', 'sudo', 'df', 'dpkg', 'apt-mark', 'apt-get', 'do-release-upgrade']) {
-    if (scenario === 'missing-tool' && name === 'do-release-upgrade') continue;
+    if (scenario.startsWith('missing-tool') && name === 'do-release-upgrade') continue;
     fs.symlinkSync(dispatch, path.join(bin, name));
   }
   const script = library().find(item => item.name === 'dist-upgrade.sh');
@@ -90,7 +93,7 @@ test('requires a read-only preflight for the bundled recipe and exact copies', t
   assert.ok(!result.commands.some(c => ['apt-get', 'do-release-upgrade', 'sudo'].includes(c.name)));
 });
 
-for (const scenario of ['unsupported', 'reboot', 'audit', 'held', 'low-space']) {
+for (const scenario of ['unsupported', 'audit', 'held', 'low-space']) {
   test(`required preflight blocks ${scenario} without package changes`, t => {
     const result = run(t, scenario, true);
     assert.notEqual(result.status, 0);
@@ -105,7 +108,7 @@ test('upgrades one offered release interactively after updating current packages
   const check = result.commands.findIndex(c => c.args.includes('--check-dist-upgrade-only'));
   const packages = result.commands.findIndex(c => c.args.includes('dist-upgrade'));
   const upgrade = result.commands.findIndex(c => c.args.includes('--frontend=DistUpgradeViewText'));
-  assert.ok(check >= 0 && packages > check && upgrade > packages);
+  assert.ok(packages >= 0 && check > packages && upgrade > check);
   assert.ok(result.commands[packages].args.includes('APT::Get::Always-Include-Phased-Updates=true'));
   assert.ok(!result.commands.some(c => c.args.includes('-y') || c.args.includes('-d')));
   assert.equal(result.commands.filter(c => c.name === 'do-release-upgrade').length, 2);
@@ -125,22 +128,38 @@ test('installs the release upgrader when it is missing', t => {
   assert.ok(install >= 0 && check > install);
 });
 
-for (const scenario of ['unsupported', 'reboot', 'audit', 'held', 'low-space']) {
+for (const scenario of ['unsupported', 'audit', 'held', 'low-space']) {
   test(`blocks before package changes for ${scenario}`, t => {
     const result = run(t, scenario);
-    assert.equal(result.status, scenario === 'reboot' ? 10 : 20, result.stderr);
+    assert.equal(result.status, 20, result.stderr);
     assert.ok(!result.commands.some(c => ['apt-get', 'do-release-upgrade'].includes(c.name)));
   });
 }
 
-for (const scenario of ['no-release', 'check-error', 'index-error', 'package-error', 'new-reboot']) {
+for (const scenario of ['reboot', 'reboot-pkgs']) {
+  test(`preflight allows current-release updates with ${scenario}`, t => {
+    const result = run(t, scenario, true);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!result.commands.some(c => ['apt-get', 'do-release-upgrade', 'sudo'].includes(c.name)));
+  });
+}
+
+for (const scenario of ['no-release', 'check-error', 'index-error', 'package-error', 'new-reboot', 'reboot', 'reboot-pkgs', 'missing-tool-reboot']) {
   test(`does not start a release upgrade after ${scenario}`, t => {
     const result = run(t, scenario);
     assert.notEqual(result.status, 0);
     assert.ok(!result.commands.some(c => c.args.includes('--frontend=DistUpgradeViewText')));
     if (['no-release', 'check-error'].includes(scenario)) {
-      assert.ok(!result.commands.some(c => c.args.includes('dist-upgrade')));
+      assert.ok(result.commands.some(c => c.args.includes('dist-upgrade')));
     }
+    if (['new-reboot', 'reboot', 'reboot-pkgs'].includes(scenario)) {
+      assert.equal(result.status, 10, result.stderr);
+      assert.ok(result.commands.some(c => c.args.includes('update')));
+      assert.ok(result.commands.some(c => c.args.includes('dist-upgrade')));
+      assert.ok(result.commands.some(c => c.args.includes('check')));
+      assert.ok(!result.commands.some(c => c.name === 'do-release-upgrade'));
+    }
+    if (scenario === 'missing-tool-reboot') assert.equal(result.status, 10, result.stderr);
   });
 }
 

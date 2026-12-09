@@ -30,7 +30,7 @@ const sourceLimit = 65536;
 function scriptPreflight(script) {
   if (script.id === updateScripts.preflight.id) return null;
   if (script.id === updateScripts.upgrade.id) {
-    return { mode: 'required', description: 'Check Ubuntu version, disk space, package health, and pending reboots.', probe: preflight };
+    return { mode: 'required', description: 'Check Ubuntu version, disk space, and package health. Package updates can run with a pending reboot.', probe: preflight };
   }
   if (script.id === rebootScript.id) {
     return { mode: 'required', description: 'Check the current boot ID and configured services before rebooting.' };
@@ -39,7 +39,7 @@ function scriptPreflight(script) {
   if (script.source === distUpgrade) {
     return {
       mode: 'required',
-      description: 'Check Ubuntu, disk space, package health, held packages, and pending reboots.',
+      description: 'Check Ubuntu, disk space, package health, and held packages. Current-release packages update before any required reboot.',
       probe: distUpgrade.slice(0, distUpgrade.indexOf('\n# Package changes start below this line.')) +
         '\nprintf "Distribution upgrade preflight passed.\\n"\n'
     };

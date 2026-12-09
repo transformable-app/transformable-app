@@ -412,6 +412,30 @@ const fleetRefs = [{ id: '10', owner: 'one' }, { id: '10', owner: 'two' }, { id:
 const marker = pty => '\x1b]' + pty.args.at(-1).match(/transformable-[0-9a-f-]+:/)[0];
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('history reboot uses the selected backup and run without an existing terminal', async () => {
+  const app = fleetHarness();
+  await app.actions.terminalReboot({ id: '10', owner: 'one', runId: 'blocked-run' });
+  assert.equal(app.controls.confirmations, 1);
+  assert.equal(app.controls.ptys.at(-1).args.at(-2), 'one.example');
+  const session = app.controls.events.find(event => event.type === 'scriptTerminal');
+  assert.equal(session.owner, 'one');
+  assert.equal(session.runId, 'blocked-run');
+});
+
+test('history reboot respects cancellation and rejects a changed profile after confirmation', async () => {
+  const app = fleetHarness();
+  const payload = { id: '10', owner: 'one', runId: 'blocked-run' };
+  app.controls.confirm = 0;
+  await app.actions.terminalReboot(payload);
+  assert.equal(app.controls.ptys.length, 0);
+  app.controls.confirm = 1;
+  app.controls.beforeConfirm = () => {
+    app.state.accounts.one.profiles['10'] = { ...app.state.accounts.one.profiles['10'], host: 'changed.example' };
+  };
+  await assert.rejects(app.actions.terminalReboot(payload), /SSH profile changed/);
+  assert.equal(app.controls.ptys.length, 0);
+});
+
 test('Fleet inventory includes every backup and local server with unique IDs and public profiles', () => {
   const app = fleetHarness();
   const fleet = app.accountInventory().fleet;

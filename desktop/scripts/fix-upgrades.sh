@@ -30,8 +30,7 @@ apt_command() {
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
-check_reboot
-
+# A pending reboot does not prevent APT from repairing and upgrading packages.
 echo 'Configuring interrupted packages...'
 if ! as_admin /usr/bin/dpkg --force-confdef --force-confold --configure -a; then
   echo 'Package configuration failed. APT will attempt dependency repair.' >&2
@@ -49,8 +48,6 @@ if [ -n "$audit" ]; then
   printf '%s\n' "$audit" >&2
   exit 21
 fi
-check_reboot
-
 echo 'Installing routine upgrades...'
 apt_command /usr/bin/apt-get -y --no-remove upgrade
 
