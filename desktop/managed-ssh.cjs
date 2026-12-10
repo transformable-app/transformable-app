@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { ssh } = require('./transport.cjs');
+const { optionalServiceStages } = require('./provisioning-services.cjs');
+const { lifecycleStages } = require('./managed-app-lifecycle.cjs');
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const root = '/var/lib/transformable-desktop';
 const active = new Set(['submitted', 'running', 'reconnecting', 'cancel_requested']);
@@ -68,7 +70,7 @@ df -Pk /var
 available=$(df -Pk /var 2>/dev/null | awk 'NR==2 {print $4}')
 if [ "\${available:-0}" -lt 2097152 ]; then block 'At least 2 GiB of free space is required on /var.'; fi
 printf '%s\\n' '--- Existing services ---'
-if [ -f /root/.forge-provisioned ]; then block 'Existing Forge host: bootstrap is unavailable.'; fi
+if [ -f /root/.forge-provisioned ]; then block 'Previously provisioned host: bootstrap is unavailable.'; fi
 if [ ! -f /var/lib/transformable-desktop/managed-host ]; then
 if command -v docker >/dev/null || command -v nginx >/dev/null; then block 'Existing Docker/Nginx installation: automatic adoption is unavailable.'; fi
 fi
@@ -99,7 +101,7 @@ function bootstrap(manager) {
   if (!['portainer', 'komodo'].includes(manager)) throw new Error('Choose Portainer or Komodo.');
   // Both profiles use the official Docker packages. Only Portainer runs a rootless daemon.
   return [{ name: 'Prerequisites', source: preflight + `
-test ! -f /root/.forge-provisioned || { echo 'Existing Forge host: use its current tools, not bootstrap.'; exit 1; }
+test ! -f /root/.forge-provisioned || { echo 'Previously provisioned host: use its current management tools.'; exit 1; }
 if [ ! -f ${root}/managed-host ]; then
 if command -v docker >/dev/null || command -v nginx >/dev/null; then echo 'Existing Docker/Nginx installation. Automatic adoption is not supported.'; exit 1; fi
 touch ${root}/managed-host
@@ -161,6 +163,7 @@ function createManagedSSH({ directory, connection, encrypt, decrypt, approve, bu
   const file = path.join(directory, 'inventory.json');
   let state;
   try { state = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; state = { version: 1, servers: {}, apps: {}, operations: [] }; }
+  state.backupSpecs ||= {};
   const inFlight = new Set();
   if (state.version !== 1) throw new Error('Unsupported managed inventory version.');
   const save = () => {
@@ -176,7 +179,7 @@ function createManagedSSH({ directory, connection, encrypt, decrypt, approve, bu
     if (result.code !== 0) throw new Error('SSH request failed. Check the connection and inspect the operation before retrying.');
     return result.stdout;
   }
-  async function start(ref, kind, stages, details, appId) {
+  async function start(ref, kind, stages, details, appId, secretValues = [], prepare) {
     const { profile } = target(ref);
     if (locked(profile) || busy(profile) || inFlight.has(scope(ref))) throw new Error('This host has an active operation. Refresh its status first.');
     inFlight.add(scope(ref));
@@ -185,13 +188,13 @@ function createManagedSSH({ directory, connection, encrypt, decrypt, approve, bu
       if (target(ref).profile !== profile || busy(profile)) throw new Error('The connection changed or became busy. Review again.');
       const id = randomUUID();
       const source = runner(id, stages);
-      const op = { id, ref, kind, appId, host: profile.host.toLowerCase(), port: Number(profile.port || 22), connection: JSON.stringify([profile.host, profile.user, profile.port]), status: 'submitted', phase: 'Submitting', createdAt: Date.now(), version: 1, hash: createHash('sha256').update(source).digest('hex'), encryptedRedactions: encrypt(JSON.stringify(stages.map(s => s.source))) };
-      state.operations.unshift(op); save();
+      const op = { id, ref, kind, appId, host: profile.host.toLowerCase(), port: Number(profile.port || 22), connection: JSON.stringify([profile.host, profile.user, profile.port]), status: 'submitted', phase: 'Submitting', createdAt: Date.now(), version: 1, hash: createHash('sha256').update(source).digest('hex'), encryptedSecrets: encrypt(JSON.stringify(secretValues.filter(Boolean))), encryptedRedactions: encrypt(JSON.stringify(stages.map(s => s.source))) };
+      state.operations.unshift(op); prepare?.(op); save();
       const dir = `${root}/runs/${id}`;
       const unit = `transformable-desktop-${id}.service`;
-      const unitSource = `[Unit]\nDescription=Transformable Desktop operation\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=oneshot\nExecStart=/bin/bash ${dir}/run.sh\nStandardOutput=append:${dir}/output.log\nStandardError=append:${dir}/output.log\n[Install]\nWantedBy=multi-user.target\n`;
+      const unitSource = `[Unit]\nDescription=Transformable Desktop operation\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=oneshot\nEnvironmentFile=-${dir}/connection.env\nExecStart=/bin/bash ${dir}/run.sh\nStandardOutput=append:${dir}/output.log\nStandardError=append:${dir}/output.log\n[Install]\nWantedBy=multi-user.target\n`;
       try {
-        await remote(profile, 'bash -s', `set -euo pipefail\numask 077\ntest "$(id -u)" = 0\ninstall -d -m 0711 ${root}\ninstall -d -m 0700 ${root}/runs ${dir}\ninstall -d -m 0755 ${root}/apps\n` + writeRemote(`${dir}/run.sh`, source, '700') + writeRemote(`/etc/systemd/system/${unit}`, unitSource, '600') + `systemctl daemon-reload\nsystemctl enable ${unit}\nsystemctl start --no-block ${unit}\n`);
+        await remote(profile, 'bash -s', `set -euo pipefail\numask 077\ntest "$(id -u)" = 0\ninstall -d -m 0711 ${root}\ninstall -d -m 0700 ${root}/runs ${dir}\ninstall -d -m 0755 ${root}/apps\n` + `echo "TD_SSH_PORT=$(printf '%s' "\${SSH_CONNECTION:-}" | awk '{print $4}')" > ${dir}/connection.env\n` + writeRemote(`${dir}/run.sh`, source, '700') + writeRemote(`/etc/systemd/system/${unit}`, unitSource, '600') + `systemctl daemon-reload\nsystemctl enable ${unit}\nsystemctl start --no-block ${unit}\n`);
         op.status = 'running';
       } catch { op.status = 'reconnecting'; }
       save(); return { id };
@@ -210,10 +213,12 @@ function createManagedSSH({ directory, connection, encrypt, decrypt, approve, bu
       }
       return { output: result.stdout + (result.stderr ? '\n' + result.stderr : '') };
     },
-    async provision({ ref, manager, managerDomain, managerEmail, managerPassword }) {
+    async provision({ ref, manager, managerDomain, managerEmail, managerPassword, services = {} }) {
       const existing = state.servers[scope(ref)];
       if (existing && existing.manager !== manager) throw new Error('Automatic container-manager conversion is not supported.');
-      const stages = bootstrap(manager);
+      const servicesPlan = optionalServiceStages(services, target(ref).profile.port);
+      const baseline = bootstrap(manager);
+      const stages = [baseline[0], ...servicesPlan.preflightStages, ...baseline.slice(1), ...servicesPlan.stages];
       const host = domain(managerDomain);
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(managerEmail || '')) throw new Error('Enter an ACME email.');
       if (typeof managerPassword !== 'string' || managerPassword.length < 12 || managerPassword.length > 256 || /[\r\n\0]/.test(managerPassword)) throw new Error('Manager password requires 12–256 characters without line breaks.');
@@ -249,38 +254,131 @@ volumes:
         const env = `DATABASE_PASSWORD=${escaped}\nKOMODO_DATABASE_USERNAME=admin\nKOMODO_DATABASE_PASSWORD=${escaped}\nKOMODO_HOST=https://${host}\nKOMODO_LOCAL_AUTH=true\nKOMODO_INIT_ADMIN_USERNAME=admin\nKOMODO_INIT_ADMIN_PASSWORD=${escaped}\nKOMODO_FIRST_SERVER_NAME=Transformable\nKOMODO_PERIPHERY_PUBLIC_KEY=file:/config/keys/periphery.pub\nPERIPHERY_CORE_ADDRESS=ws://core:9120\nPERIPHERY_CONNECT_AS=Transformable\nPERIPHERY_CORE_PUBLIC_KEYS=file:/config/keys/core.pub\nPERIPHERY_ROOT_DIRECTORY=/etc/komodo\n`;
         stages.splice(stages.length - 1, 0, ...deployStages({ id: 'manager-komodo', stack: 'td-komodo' }, { compose, env, domain: '', port: null }, 'komodo'));
       } else {
-        stages.splice(stages.length - 1, 0, { name: 'Initialize Portainer admin', source: writeRemote(`${root}/portainer-admin.json`, JSON.stringify({ Username: 'admin', Password: managerPassword })) + `\nfor i in $(seq 1 30); do if curl -ksf https://127.0.0.1:9443/api/status >/dev/null; then break; fi; sleep 2; done\ncurl -ksf -H 'Content-Type: application/json' --data-binary @${root}/portainer-admin.json https://127.0.0.1:9443/api/users/admin/init >/dev/null\nrm -f ${root}/portainer-admin.json\n` });
+        stages.splice(stages.length - 1, 0, { name: 'Initialize Portainer admin', source: writeRemote(`${root}/portainer-admin.json`, JSON.stringify({ Username: 'admin', Password: managerPassword })) + `\nfor i in $(seq 1 30); do if curl -ksf https://127.0.0.1:9443/api/status >/dev/null; then break; fi; sleep 2; done\nif ! curl -ksf -H 'Content-Type: application/json' --data-binary @${root}/portainer-admin.json https://127.0.0.1:9443/api/auth >/dev/null; then\ncurl -ksf -H 'Content-Type: application/json' --data-binary @${root}/portainer-admin.json https://127.0.0.1:9443/api/users/admin/init >/dev/null\ncurl -ksf -H 'Content-Type: application/json' --data-binary @${root}/portainer-admin.json https://127.0.0.1:9443/api/auth >/dev/null\nfi\nrm -f ${root}/portainer-admin.json\n` });
       }
       const proxy = `server { listen 80; server_name ${host}; location / { proxy_pass ${manager === 'portainer' ? 'https://127.0.0.1:9443' : 'http://127.0.0.1:9120'}; proxy_set_header Host $host; proxy_set_header X-Forwarded-Proto $scheme; proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; } }\n`;
       stages.push({ name: 'Manager HTTPS', source: writeRemote('/etc/nginx/sites-available/td-manager', proxy, '644') + `ln -sf /etc/nginx/sites-available/td-manager /etc/nginx/sites-enabled/td-manager\nnginx -t\nsystemctl reload nginx\ncertbot --nginx --non-interactive --agree-tos --redirect -m ${quote(managerEmail)} -d ${quote(host)}\ncurl --fail --silent --max-time 30 https://${host}/ >/dev/null\n` });
-      const result = await start(ref, 'provision', stages, `Provision Ubuntu with Nginx, certificate renewal, Docker and ${manager} at ${host}?\n\nUse a clean host. Existing SSH keys and firewall rules are preserved. The manager receives HTTPS through Nginx. Point its DNS records to this host first.`, null);
-      state.servers[scope(ref)] = { ref, manager, operationId: result.id }; save(); return result;
+      const result = await start(ref, 'provision', stages, `Provision Ubuntu with Nginx, certificate renewal, Docker and ${manager} at ${host}?\n\nUse a clean host. Existing SSH keys and firewall rules are preserved. The manager receives HTTPS through Nginx. Point its DNS records to this host first.\n\nOptional host stages: ${servicesPlan.stages.map(stage => stage.name).join(', ')}`, null, [managerPassword, servicesPlan.options.databasePassword], op => {
+        state.servers[scope(ref)] = { ref, manager, managerDomain: host, operationId: op.id, services: Object.fromEntries(Object.entries(servicesPlan.options).filter(([key]) => !/password/i.test(key))) };
+      });
+      return result;
     },
     async list({ ref }) {
       target(ref);
-      return { server: state.servers[scope(ref)] || null, apps: Object.values(state.apps).filter(a => scope(a.ref) === scope(ref)).map(({ encryptedSpec, ...app }) => app), operations: state.operations.filter(o => scope(o.ref) === scope(ref)).map(({ encryptedRedactions, connection, ...op }) => op) };
+      return { server: state.servers[scope(ref)] || null, apps: Object.values(state.apps).filter(a => scope(a.ref) === scope(ref)).map(({ encryptedSpec, pendingSpec, ...app }) => app), operations: state.operations.filter(o => scope(o.ref) === scope(ref)).map(({ encryptedRedactions, encryptedSecrets, connection, ...op }) => op) };
     },
     async install({ ref, ...input }) {
       const spec = appSpec(input), server = state.servers[scope(ref)];
       if (!server || !state.operations.some(o => o.id === server.operationId && o.status === 'succeeded')) throw new Error('Complete provisioning and refresh its successful result first.');
       if (Object.values(state.apps).some(a => scope(a.ref) === scope(ref) && a.status !== 'removed' && (a.name === spec.name || (spec.domain && a.domain === spec.domain) || (spec.port && a.port === spec.port)))) throw new Error('An app already reserves that name, domain, or proxy port.');
+      if (spec.domain && spec.domain === server.managerDomain) throw new Error('The manager already uses this domain.');
       const id = randomUUID(), app = { id, ref, name: spec.name, domain: spec.domain, port: spec.port, stack: 'td-' + id, status: 'installing', encryptedSpec: encrypt(JSON.stringify(spec)) };
-      const result = await start(ref, 'install', deployStages(app, spec, server.manager), `Install ${spec.name}?\n\nCompose definitions can execute privileged containers and mount host files. Only install definitions you trust.\n\n${spec.domain ? 'HTTPS domain: ' + spec.domain + '\nProxy target: localhost:' + spec.port : 'No public proxy requested.'}\n\n${spec.compose}`, id);
-      app.operationId = result.id; state.apps[id] = app; save(); return result;
+      const result = await start(ref, 'install', deployStages(app, spec, server.manager), `Install ${spec.name}?\n\nCompose definitions can execute privileged containers and mount host files. Only install definitions you trust.\n\n${spec.domain ? 'HTTPS domain: ' + spec.domain + '\nProxy target: localhost:' + spec.port : 'No public proxy requested.'}\n\n${spec.compose}`, id, [], op => { app.operationId = op.id; state.apps[id] = app; });
+      return result;
     },
-    async appAction({ ref, appId, action }) {
+    async refresh({ ref }) {
+      target(ref);
+      for (const op of state.operations.filter(op => scope(op.ref) === scope(ref) && active.has(op.status))) await this.status({ ref, operationId: op.id });
+      return this.list({ ref });
+    },
+    async services({ ref, services }) {
+      const server = state.servers[scope(ref)];
+      if (!server) throw new Error('Provision this host first.');
+      const plan = optionalServiceStages(services, target(ref).profile.port);
+      const result = await start(ref, 'host-services', [{ name: 'Preflight', source: preflight }, ...plan.preflightStages, ...plan.stages], 'Apply optional host services?\n\n' + plan.stages.map(stage => stage.name).join('\n'), null, [plan.options.databasePassword]);
+      server.services = Object.fromEntries(Object.entries(plan.options).filter(([key]) => !/password/i.test(key))); save(); return result;
+    },
+    async serviceAction({ ref, service, action }) {
+      if (!/^(nginx|mysql|redis-server|memcached|mongod|supervisor|fail2ban|docker|php8\.[345]-fpm)$/.test(service) || !['status','start','stop','restart','reload','enable','disable'].includes(action)) throw new Error('Invalid service action.');
+      if (action === 'status') return { output: await remote(target(ref).profile, `systemctl status --no-pager --lines=30 ${service} 2>&1 || true`) };
+      return start(ref, 'service-' + action, [{ name: service + ': ' + action, source: `systemctl ${action} ${service}\nsystemctl status --no-pager --lines=10 ${service} || true\n` }], `${action} ${service}? This can interrupt dependent applications.`, null);
+    },
+    async health({ ref }) {
+      const server = state.servers[scope(ref)];
+      if (!server) throw new Error('Provision this host first.');
+      const prefix = dockerPrefix(server.manager);
+      const source = prefix + `set +e
+versions=$(docker_cmd version --format '{{.Client.Version}}|{{.Server.Version}}' 2>/dev/null)
+version_status=$?
+if [ "$version_status" -eq 0 ]; then
+  client=$(printf '%s' "$versions" | cut -d'|' -f1)
+  daemon=$(printf '%s' "$versions" | cut -d'|' -f2)
+  printf 'CLIENT\\t%s\\nDAEMON\\t%s\\n' "$client" "$daemon"
+  docker_cmd ps --all --format '{{.Names}}\\t{{.Image}}\\t{{.State}}\\t{{.Status}}' 2>/dev/null | while IFS="$(printf '\\t')" read -r name image state status; do printf 'CONTAINER\\t%s\\t%s\\t%s\\t%s\\n' "$name" "$image" "$state" "$status"; done
+else
+  echo 'DOCKER_UNAVAILABLE'
+fi
+`;
+      const output = await remote(target(ref).profile, 'bash -s', source);
+      const result = { manager: server.manager, clientVersion: '', daemonVersion: '', daemonHealthy: false, containers: [] };
+      for (const line of output.split('\n')) {
+        const [kind, ...parts] = line.split('\t');
+        if (kind === 'CLIENT') result.clientVersion = parts.join('\t');
+        else if (kind === 'DAEMON') { result.daemonVersion = parts.join('\t'); result.daemonHealthy = Boolean(result.daemonVersion); }
+        else if (kind === 'CONTAINER' && parts.length >= 4) result.containers.push({ name: parts[0], image: parts[1], state: parts[2], status: parts.slice(3).join('\t') });
+      }
+      return result;
+    },
+    async deployPublicKey({ ref, user }) {
+      if (typeof user !== 'string' || !/^[a-z_][a-z0-9_-]{0,30}$/.test(user)) throw new Error('Invalid application user.');
+      return { output: await remote(target(ref).profile, `cat /home/${user}/.ssh/id_ed25519.pub`) };
+    },
+    async appRead({ ref, appId, action }) {
       const app = state.apps[appId];
-      if (!app || scope(app.ref) !== scope(ref) || !['redeploy', 'remove'].includes(action)) throw new Error('Invalid app action.');
+      if (!app || scope(app.ref) !== scope(ref) || !['status','logs'].includes(action)) throw new Error('Invalid application inspection.');
+      const dir = `${root}/apps/${app.id}`;
+      const source = dockerPrefix(state.servers[scope(ref)].manager) + `docker_cmd compose --project-name ${quote(app.stack)} --env-file ${quote(dir+'/app.env')} -f ${quote(dir+'/compose.yaml')} ` + (action === 'logs' ? 'logs --no-color --tail=100' : 'ps --all') + '\n';
+      let output = await remote(target(ref).profile, 'bash -s', source);
       const spec = JSON.parse(decrypt(app.encryptedSpec));
-      const result = await start(ref, action, deployStages(app, spec, state.servers[scope(ref)].manager, action === 'remove'), `${action === 'remove' ? 'Remove' : 'Redeploy'} ${app.name}?\n\n${action === 'remove' ? 'Named volumes and bind-mounted data are retained.' : 'Uses the saved deployment definition and environment.'}`, app.id);
-      app.operationId = result.id; save(); return result;
+      for (const line of spec.env.split('\n')) { const value = line.match(/^[A-Za-z_][A-Za-z0-9_]*=(.+)$/)?.[1]; if (value) { output = output.split(value).join('[REDACTED]'); if (value.startsWith("'") && value.endsWith("'")) output = output.split(value.slice(1,-1)).join('[REDACTED]'); try { output = output.split(JSON.parse(value)).join('[REDACTED]'); } catch {} } }
+      return { output };
+    },
+    async appConfig({ ref, appId }) {
+      const app = state.apps[appId];
+      if (!app || scope(app.ref) !== scope(ref)) throw new Error('Application unavailable.');
+      const spec = JSON.parse(decrypt(app.encryptedSpec));
+      return { name: spec.name, domain: spec.domain, port: spec.port || '', email: spec.email, compose: '', env: '' };
+    },
+    async configure({ ref, appId, ...input }) {
+      const app = state.apps[appId];
+      if (!app || scope(app.ref) !== scope(ref) || app.status === 'removed') throw new Error('Application unavailable.');
+      const previous = JSON.parse(decrypt(app.encryptedSpec));
+      const spec = appSpec({ ...previous, ...input, name: app.name, compose: input.compose || previous.compose, env: input.env || previous.env });
+      if (spec.domain !== previous.domain) throw new Error('Changing an existing public domain requires a new app.');
+      const result = await start(ref, 'configure', deployStages(app, spec, state.servers[scope(ref)].manager), 'Apply new application configuration? Blank Compose and environment fields retain their saved values.', app.id, [], op => { app.pendingSpec = encrypt(JSON.stringify(spec)); app.operationId = op.id; });
+      return result;
+    },
+    async appAction({ ref, appId, action, backupId }) {
+      const app = state.apps[appId];
+      if (!app || scope(app.ref) !== scope(ref) || app.status === 'removed' || !['redeploy','remove','start','stop','restart','update','backup','restore'].includes(action)) throw new Error('Invalid app action.');
+      const spec = JSON.parse(decrypt(app.encryptedSpec));
+      const manager = state.servers[scope(ref)].manager;
+      if (action === 'restore' && !app.backups?.some(backup => backup.id === backupId && backup.status === 'ready')) throw new Error('Select a completed backup from this app.');
+      if (action === 'backup') backupId = randomUUID();
+      let stages = ['redeploy','remove'].includes(action) ? deployStages(app, spec, manager, action === 'remove') : lifecycleStages(app, manager, action, backupId);
+      if (action === 'restore') {
+        const saved = state.backupSpecs[backupId];
+        if (!saved) throw new Error('This backup has no saved configuration.');
+        stages = [...stages, ...deployStages(app, JSON.parse(decrypt(saved)), manager)];
+      }
+      const detail = action === 'remove' ? 'Named volumes and bind-mounted data are retained.' : action === 'restore' ? 'This overwrites the current named-volume data with the selected backup. Back up current data first.' : action === 'backup' ? 'Stops this stack during backup, then restarts it. Shared, external, and bind-mounted data require a separate backup.' : action === 'update' ? 'Pulls current images for the saved tags and recreates the stack. Database migrations cannot be rolled back automatically.' : 'Uses the saved deployment definition and environment.';
+      const result = await start(ref, action, stages, `${action} ${app.name}?\n\n${detail}`, app.id, [], op => {
+        op.backupId = backupId;
+        if (action === 'backup') {
+          state.backupSpecs[backupId] = app.encryptedSpec;
+          app.backups ||= []; app.backups.unshift({ id: backupId, operationId: op.id, createdAt: Date.now(), status: 'pending', path: `${root}/apps/${app.id}/backups/${backupId}` });
+        }
+        app.operationId = op.id;
+      });
+      return result;
     },
     async retry({ ref, operationId }) {
       const op = state.operations.find(o => o.id === operationId && scope(o.ref) === scope(ref));
-      if (!op || !['failed', 'blocked', 'canceled'].includes(op.status)) throw new Error('Refresh a terminal operation result before retrying. Unknown work cannot be retried.');
+      if (!op || !['failed', 'blocked', 'canceled', 'interrupted'].includes(op.status)) throw new Error('Refresh a terminal operation result before retrying. Unknown work cannot be retried.');
+      if (op.kind === 'backup') throw new Error('Create a new backup instead of retrying an incomplete snapshot.');
       const { profile } = target(ref);
       if (op.connection !== JSON.stringify([profile.host, profile.user, profile.port]) || locked(profile) || busy(profile)) throw new Error('Connection changed or host busy.');
-      if (!await approve('Retry the incomplete stages of this operation? Completed checkpoints are retained. Inspect remote state before retrying a failed stage.')) throw new Error('Operation canceled.');
+      if (!await approve('Retry the incomplete stages of this operation? Completed checkpoints are retained. Inspect remote state before retrying a failed stage.' + (op.kind === 'restore' ? '\n\nThis will overwrite the current named-volume data again.' : ''))) throw new Error('Operation canceled.');
       if (target(ref).profile !== profile) throw new Error('Connection changed.');
       const unit = 'transformable-desktop-' + op.id + '.service';
       const status = await remote(profile, `systemctl is-active ${unit} || true`);
@@ -301,18 +399,35 @@ volumes:
       const dir = `${root}/runs/${op.id}`;
       if (cancel) { await remote(profile, `test -d ${dir} && touch ${dir}/cancel`); op.status = 'cancel_requested'; save(); }
       let result;
-      try { result = await remote(profile, `cat ${dir}/status 2>/dev/null || echo unknown; cat ${dir}/phase 2>/dev/null || echo Waiting; tail -c 60000 ${dir}/output.log 2>/dev/null || true`); }
+      try { result = await remote(profile, `status=$(cat ${dir}/status 2>/dev/null || echo unknown)
+if [ "$status" = running ]; then
+unit_state=$(systemctl show --property=ActiveState --value transformable-desktop-${op.id}.service 2>/dev/null || true)
+case "$unit_state" in failed|inactive) status=interrupted;; esac
+fi
+printf '%s\n' "$status"
+cat ${dir}/phase 2>/dev/null || echo Waiting
+tail -c 60000 ${dir}/output.log 2>/dev/null || true`); }
       catch { return { status: op.status, phase: 'Waiting for SSH reconnection', output: '' }; }
       const [status, phase, ...lines] = result.split('\n');
-      if (['running', 'succeeded', 'failed', 'blocked', 'canceled'].includes(status)) op.status = status;
+      if (['running', 'succeeded', 'failed', 'blocked', 'canceled', 'interrupted'].includes(status)) op.status = status === 'running' && op.status === 'cancel_requested' ? 'cancel_requested' : status;
       op.phase = phase;
       const app = state.apps[op.appId];
-      if (app && app.operationId === op.id && ['failed', 'blocked', 'canceled'].includes(op.status)) app.status = op.status;
-      if (app && app.operationId === op.id && op.status === 'succeeded') app.status = op.kind === 'remove' ? 'removed' : 'ready';
-      if (['succeeded', 'failed', 'blocked', 'canceled'].includes(op.status)) await remote(profile, `systemctl disable transformable-desktop-${op.id}.service`).catch(() => {});
+      if (app && app.operationId === op.id && op.kind !== 'backup' && ['failed', 'blocked', 'canceled', 'interrupted'].includes(op.status)) app.status = op.status;
+      if (app && ['failed','blocked','canceled','interrupted'].includes(op.status)) { const backup = app.backups?.find(item => item.operationId === op.id); if (backup) backup.status = op.status; }
+      if (app && op.status === 'succeeded') {
+        const backup = app.backups?.find(item => item.operationId === op.id); if (backup) backup.status = 'ready';
+        if (app.operationId === op.id) {
+          if (op.kind !== 'backup') app.status = op.kind === 'remove' ? 'removed' : op.kind === 'stop' ? 'stopped' : 'ready';
+          if (op.kind === 'restore' && state.backupSpecs[op.backupId]) app.encryptedSpec = state.backupSpecs[op.backupId];
+          if (op.kind === 'configure' && app.pendingSpec) { app.encryptedSpec = app.pendingSpec; delete app.pendingSpec; }
+          const applied = JSON.parse(decrypt(app.encryptedSpec)); app.domain = applied.domain; app.port = applied.port;
+        }
+      }
+      if (['succeeded', 'failed', 'blocked', 'canceled', 'interrupted'].includes(op.status)) await remote(profile, `systemctl disable transformable-desktop-${op.id}.service`).catch(() => {});
       save();
       let output = lines.join('\n');
       // Environment values and credential assignments never leave main in operation output.
+      for (const secret of JSON.parse(op.encryptedSecrets ? decrypt(op.encryptedSecrets) : '[]')) output = output.split(secret).join('[REDACTED]');
       const sources = JSON.parse(decrypt(op.encryptedRedactions));
       for (const source of sources) for (const match of source.matchAll(/printf %s '([^']+)' \| base64 -d/g)) {
         const contents = Buffer.from(match[1], 'base64').toString();

@@ -346,3 +346,34 @@ pre.terminal-output{
 .managed-fields legend { color: var(--accent); padding: 0 6px; font-weight: 700; }
 .managed-secret-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .project svg.ssh-connected,.heading svg.ssh-connected{color:var(--success)}
+.managed-columns { grid-template-columns: minmax(0, 1fr); }
+.managed-accordion { padding: 0; }
+.managed-accordion > summary { padding: 20px 22px; cursor: pointer; display: flex; align-items: center; gap: 12px; list-style: none; }
+.managed-accordion > summary::before { content: '›'; color: var(--accent); font-size: 24px; transition: transform .15s; }
+.managed-accordion[open] > summary::before { transform: rotate(90deg); }
+.managed-accordion > summary::-webkit-details-marker { display: none; }
+.managed-accordion > summary h3 { margin: 0; }
+.managed-accordion-body { border-top: 1px solid var(--line); padding: 20px 22px; }
+.managed-service-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px,1fr)); gap: 0 18px; }
+.managed-service-bulk { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0 14px; }
+.managed-health { border:1px solid var(--line); border-radius:10px; padding:14px; margin:8px 0 18px; }
+.managed-health-heading,.managed-health-summary,.managed-health-container { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.managed-health-heading { justify-content:space-between; }
+.managed-health-heading h4 { margin:0; }
+.managed-health-summary { padding:10px 0; }
+.managed-health-containers { display:grid; gap:7px; }
+.managed-health-container { border:1px solid var(--line); border-left:4px solid var(--muted); border-radius:7px; padding:9px 10px; }
+.managed-health-container strong { min-width:120px; }
+.managed-health-container span:nth-child(3) { color:var(--muted); overflow-wrap:anywhere; }
+.managed-health-container.is-healthy { border-left-color:#228b55; background:color-mix(in srgb,#228b55 8%,transparent); }
+.managed-health-container.is-warning { border-left-color:#bc7a12; background:color-mix(in srgb,#bc7a12 9%,transparent); }
+.managed-health-container.is-unhealthy { border-left-color:#c43f42; background:color-mix(in srgb,#c43f42 9%,transparent); }
+.managed-health-indicator { width:10px; height:10px; border-radius:50%; background:#8b929c; flex:none; }
+.managed-health-indicator.is-healthy { background:#228b55; }
+.managed-health-indicator.is-warning { background:#bc7a12; }
+.managed-health-indicator.is-unhealthy { background:#c43f42; }
+.managed-card .managed-service-choices label, .managed-card label.managed-check { display: flex; align-items: center; gap: 10px; }
+.managed-card input[type=checkbox] { width: 16px; height: 16px; flex: none; accent-color: var(--accent); }
+.managed-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.managed-actions .nav { border: 1px solid var(--line); }
+.managed-app { padding: 12px 0 24px; border-bottom: 1px solid var(--line); }

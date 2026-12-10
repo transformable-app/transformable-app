@@ -11,7 +11,7 @@ for file in /var/log/syslog /var/log/messages /var/log/auth.log /var/log/secure 
   /var/log/kern.log /var/log/daemon.log /var/log/cron /var/log/mail.log \
   /var/log/*.log /var/log/*/*.log /var/log/*/*/*.log \
   /var/log/*/access_log /var/log/*/error_log /var/log/audit/audit.log \
-  "$HOME"/.forge/*.log "$HOME"/.pm2/pm2.log "$HOME"/.pm2/logs/*.log \
+  "$HOME"/.pm2/pm2.log "$HOME"/.pm2/logs/*.log \
   "$HOME"/*/storage/logs/*.log "$HOME"/*/current/storage/logs/*.log \
   "$HOME"/*/shared/storage/logs/*.log
 do

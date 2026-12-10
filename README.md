@@ -302,8 +302,7 @@ Password-only background provisioning is not available in this release.
 Setup installs Nginx, certificate renewal, Docker, and Portainer or Komodo.
 Portainer uses rootless Docker with a local `forge` service user.
 Komodo uses system Docker.
-The local service user does not connect the host to Laravel Forge.
-Existing Forge hosts and pre-existing Docker/Nginx installations cannot use automatic bootstrap.
+Previously provisioned hosts and existing Docker/Nginx installations cannot use automatic bootstrap.
 
 Before setup, point the manager domain to the host and allow incoming HTTP and HTTPS.
 The manager listens on localhost behind Nginx.
@@ -330,8 +329,18 @@ Remove retains named volumes and bind-mounted data.
 Remote setup stages can continue while Desktop is closed.
 Desktop must reconnect to observe completion.
 
-This implementation does not yet provide app-consistent backup/restore, managed image upgrades,
-full app-specific hooks, automatic inventory synchronization, or cloud-provider VM creation.
-Direct SSH provisioning does not replace Forge management in the web Dashboard.
+The Apps tab uses accordions. Create server opens first.
+Optional host profiles include PHP/Composer, Node tooling, MySQL, Redis, Memcached, MongoDB, Supervisor, swap, firewall, and maintenance services.
+Each profile requires an explicit selection and operation approval.
+
+Application controls include start, stop, restart, image updates, saved-version redeployment, and configuration changes.
+Backups stop the stack while they capture owned named volumes and saved configuration.
+Restore verifies checksums and volume identity before it replaces data.
+Bind mounts, external/shared volumes, and remote databases require a separate backup policy.
+Completed backups open through the existing Files view for download.
+
+Full app-specific hooks, automatic inventory synchronization, and cloud-provider VM creation remain outside this workflow.
 The generated setup scripts have automated shell checks and fake-transport tests.
 Disposable Ubuntu and live manager validation remain required before production use.
+
+The [App-server bootstrap reference](docs/provisioning/provisioning-bootstrap-reference.d) records current coverage and deferred provisioning components.

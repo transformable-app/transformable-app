@@ -10,8 +10,8 @@ Start on macOS with system OpenSSH and existing local keys. The app runs locally
 | --- | --- |
 | `POST /api/login` | Exchange the existing account credentials for a bearer token. Check the deployed login requirements, token expiry, and revocation in the first integration spike. |
 | `POST /api/servers/index` with `projection: mobile` | Page through the account-owned inventory. Read server ID, name, address, recorded Ubuntu version, and available update summaries. |
-| `GET /api/servers/update-status?server_id=…` | Optional saved report for a configured Forge server. Show the source and check time alongside the desktop result. |
-| `POST /api/servers/commands` with `run-system-updates` | The existing web UI uses this Forge queue. The desktop update action uses local SSH, with the result recorded in the desktop run history. |
+| `GET /api/servers/update-status?server_id=…` | Optional saved report for a configured server. Show the source and check time alongside the desktop result. |
+| `POST /api/servers/commands` with `run-system-updates` | The existing web UI uses this backend queue. The desktop update action uses local SSH, with the result recorded in the desktop run history. |
 
 The Electron main process calls the API over verified HTTPS. It keeps the bearer token in memory or the macOS Keychain for a remembered session. The server list uses an explicit field allowlist. The full server projection adds a container API credential, which the desktop inventory does not require.
 
@@ -46,7 +46,7 @@ Use text and icons for status. Keep logs selectable and searchable, with auto-sc
 
 The first recipe refreshes package indexes, checks the proposed changes, and installs routine Ubuntu package upgrades. It reports held packages, remaining updates, and reboot requirements. Start with Ubuntu LTS releases verified in disposable test servers. The SSH probe determines eligibility from the live OS.
 
-The routine recipe uses the package manager's native locking and a bounded lock wait. It leaves package repair, removals, `full-upgrade`, and reboot to separately approved actions. If the package manager is busy, the package database needs repair, or the host already requires a reboot, the app marks that host **Blocked**. The current Forge recipe includes forceful repair steps and is a reference for behavior only. [Ubuntu `apt-get` manual](https://manpages.ubuntu.com/manpages/jammy/man8/apt-get.8.html)
+The routine recipe uses the package manager's native locking and a bounded lock wait. It leaves package repair, removals, `full-upgrade`, and reboot to separately approved actions. If the package manager is busy, the package database needs repair, or the host already requires a reboot, the app marks that host **Blocked**. The current backend recipe includes forceful repair steps and is a reference for behavior only. [Ubuntu `apt-get` manual](https://manpages.ubuntu.com/manpages/jammy/man8/apt-get.8.html)
 
 Use a tested noninteractive privilege path for the update recipe. An SSH key proves login access. Update privileges are a separate preflight check. The app uses the account's existing authorized privilege path and reports missing access before queueing an update.
 
@@ -57,7 +57,7 @@ Use a tested noninteractive privilege path for the update recipe. An SSH key pro
 - A failed or uncertain canary pauses the queue. A later failure pauses new starts and leaves active hosts visible. **Stop starting updates** cancels queued hosts and lets active package operations finish.
 - If a connection drops during a package operation, the app marks the outcome unknown unless it has a recorded final result. On restart, the app applies the same rule to an interrupted run. It never restarts that update automatically. A separate **Recheck** action inspects package-manager health, pending packages, and reboot status. The operator reviews the result before approving another attempt.
 - The first release persists run history, output, and the last known phase in SQLite. Live monitoring depends on the desktop connection. Reattaching to a running update after a disconnect requires a later host-side runner with a durable run ID and log.
-- The app coordinates work within this installation. Other desktops, Forge, and unattended upgrades can still act on the same host. Native package locks protect individual package operations. They do not provide a shared reservation for the full workflow.
+- The app coordinates work within this installation. Other desktops, external management tools, and unattended upgrades can still act on the same host. Native package locks protect individual package operations. They do not provide a shared reservation for the full workflow.
 
 ## SSH and SFTP
 
@@ -133,4 +133,4 @@ The main process owns the local model API connection and the execution decision.
 
 - Frontend inventory and UI. [Server listing](../transformable-frontend/src/features/servers/components/server-listing.tsx), [sidebar](../transformable-frontend/src/components/layout/app-sidebar.tsx), [theme](../transformable-frontend/src/app/globals.css), [type](../transformable-frontend/src/app/layout.tsx), [update confirmation](../transformable-frontend/src/features/servers/updates/run-updates-confirmation.tsx)
 - Frontend API calls. [Sign-in](../transformable-frontend/src/lib/auth.config.ts), [update API client](../transformable-frontend/src/features/servers/updates/api.ts)
-- Backend inventory and updates. [Server controller](../transformable-backend/pyrocms/addons/shared/threetwentynine/servers-module/src/Http/Controller/Api/ServersController.php), [update controller](../transformable-backend/pyrocms/addons/shared/threetwentynine/servers-module/src/Http/Controller/Api/ServerUpdatesController.php), [Forge update script](../transformable-backend/pyrocms/addons/shared/threetwentynine/servers-module/resources/scripts/run-system-updates.sh)
+- Backend inventory and updates. [Server controller](../transformable-backend/pyrocms/addons/shared/threetwentynine/servers-module/src/Http/Controller/Api/ServersController.php), [update controller](../transformable-backend/pyrocms/addons/shared/threetwentynine/servers-module/src/Http/Controller/Api/ServerUpdatesController.php), [Backend update script](../transformable-backend/pyrocms/addons/shared/threetwentynine/servers-module/resources/scripts/run-system-updates.sh)

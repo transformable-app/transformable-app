@@ -125,3 +125,83 @@ test('inspection explains timeout separately', async t => {
   const f = fixture(t, { executeSSH: async () => { throw Object.assign(new Error('aborted'), { name: 'TimeoutError' }); } });
   await assert.rejects(f.service.inspect(f.ref), /inspection timed out/);
 });
+async function readyApp(t) {
+  const f=fixture(t), setup=await provision(f);
+  f.respond('succeeded\nVerification\nDone'); await f.service.status({ref:f.ref,operationId:setup.id});
+  const install=await f.service.install({ref:f.ref,name:'demo',compose:'services:\n  web:\n    image: nginx:stable\n',env:'PASSWORD="secret-value"'});
+  await f.service.status({ref:f.ref,operationId:install.id});
+  const app=(await f.service.list({ref:f.ref})).apps[0];
+  return {...f,app};
+}
+test('backup completion enables restore only for that application',async t=>{
+ const f=await readyApp(t);
+ const backup=await f.service.appAction({ref:f.ref,appId:f.app.id,action:'backup'});
+ let app=(await f.service.list({ref:f.ref})).apps[0];
+ assert.equal(app.backups[0].status,'pending');
+ assert.ok(!JSON.stringify(app).includes('secret-value'));
+ await f.service.status({ref:f.ref,operationId:backup.id});
+ app=(await f.service.list({ref:f.ref})).apps[0];
+ assert.equal(app.backups[0].status,'ready');
+ await assert.rejects(f.service.appAction({ref:f.ref,appId:f.app.id,action:'restore',backupId:'other'}),/completed backup/);
+ const restore=await f.service.appAction({ref:f.ref,appId:f.app.id,action:'restore',backupId:app.backups[0].id});
+ assert.ok(restore.id);
+});
+test('configuration edits preserve write-only saved values until verified success',async t=>{
+ const f=await readyApp(t);
+ const editor=await f.service.appConfig({ref:f.ref,appId:f.app.id});
+ assert.equal(editor.env,''); assert.equal(editor.compose,'');
+ const op=await f.service.configure({ref:f.ref,appId:f.app.id,...editor,port:'',compose:'',env:''});
+ assert.ok(!JSON.stringify(await f.service.list({ref:f.ref})).includes('pendingSpec'));
+ await f.service.status({ref:f.ref,operationId:op.id});
+ assert.equal((await f.service.list({ref:f.ref})).apps[0].status,'ready');
+});
+test('host options remain private and known passwords are redacted in output',async t=>{
+ const f=fixture(t);
+ const op=await f.service.provision({ref:f.ref,manager:'portainer',managerDomain:'apps.example.com',managerEmail:'admin@example.com',managerPassword:'a-strong-password',services:{mysql:true,databasePassword:'database-secret-value'}});
+ f.respond('failed\nMySQL\ndatabase-secret-value a-strong-password');
+ const result=await f.service.status({ref:f.ref,operationId:op.id});
+ assert.ok(!result.output.includes('database-secret-value'));
+ const list=JSON.stringify(await f.service.list({ref:f.ref}));
+ assert.ok(!list.includes('databasePassword')); assert.ok(!list.includes('encryptedSecrets'));
+});
+test('service actions reject arbitrary command and unit input',async t=>{
+ const f=fixture(t);
+ await assert.rejects(f.service.serviceAction({ref:f.ref,service:'nginx; id',action:'restart'}),/Invalid service/);
+ await assert.rejects(f.service.serviceAction({ref:f.ref,service:'nginx',action:'restart; id'}),/Invalid service/);
+ assert.equal(f.calls.length,0);
+});
+test('systemd operation preserves the actual remote SSH port without shell quote artifacts',async t=>{
+ const f=fixture(t); await provision(f);
+ const line=f.calls[0].input.split('\n').find(line=>line.includes('TD_SSH_PORT='));
+ const command=line.slice(0,line.lastIndexOf(' > '));
+ const result=spawnSync('/bin/bash',['-c',command],{encoding:'utf8',env:{...process.env,SSH_CONNECTION:'192.0.2.1 50000 10.0.0.1 2222'}});
+ assert.equal(result.status,0,result.stderr);
+ assert.equal(result.stdout,'TD_SSH_PORT=2222\n');
+});
+test('cancel requests remain visible until the remote stage reaches its safe checkpoint',async t=>{
+ const f=fixture(t),op=await provision(f);
+ f.respond('running\nInstalling\n');
+ const result=await f.service.status({ref:f.ref,operationId:op.id,cancel:true});
+ assert.equal(result.status,'cancel_requested');
+ assert.ok(f.service.hasActive(f.profile));
+ f.respond('canceled\nInstalling\n');
+ assert.equal((await f.service.status({ref:f.ref,operationId:op.id})).status,'canceled');
+ assert.ok(!f.service.hasActive(f.profile));
+});
+test('interrupted systemd jobs require explicit retry and failed backups do not change app readiness',async t=>{
+ const f=await readyApp(t),backup=await f.service.appAction({ref:f.ref,appId:f.app.id,action:'backup'});
+ f.respond('interrupted\nBackup\nHost rebooted');
+ await f.service.status({ref:f.ref,operationId:backup.id});
+ const app=(await f.service.list({ref:f.ref})).apps[0];
+ assert.equal(app.status,'ready'); assert.equal(app.backups[0].status,'interrupted');
+ assert.ok(!f.service.hasActive(f.profile));
+});
+test('app identity and configuration persist before a lost deployment submission',async t=>{
+ const f=await readyApp(t);
+ const disconnected=createManagedSSH({...f.args,executeSSH:async()=>{throw new Error('connection lost');}});
+ const op=await disconnected.install({ref:f.ref,name:'second',compose:'services:\n  web:\n    image: nginx:stable\n'});
+ const recovered=createManagedSSH(f.args);
+ const list=await recovered.list({ref:f.ref});
+ assert.ok(list.apps.some(app=>app.name==='second' && app.operationId===op.id));
+ assert.equal(list.operations.find(item=>item.id===op.id).status,'reconnecting');
+});

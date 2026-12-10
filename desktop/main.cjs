@@ -396,8 +396,10 @@ function logScope(item) {
   return { id: item.id, owner: item.local ? '' : owner };
 }
 function stopProcessMonitor() {
+  if (!processMonitor) return;
   processMonitor?.stop();
   processMonitor = undefined;
+  publishSSHConnections();
 }
 function startRemoteProcessMonitor(target, emit) {
   const selected = connection(target.serverId, target.owner);
@@ -411,7 +413,8 @@ function startRemoteProcessMonitor(target, emit) {
   };
 }
 function sshConnections() {
-  return [...terminals.values()].map(({ serverId, owner, connected }) => ({ serverId, owner, connected: Boolean(connected) }));
+  return [...terminals.values(), ...(processMonitor ? [processMonitor] : [])]
+    .map(({ serverId, owner, connected }) => ({ serverId, owner, connected: Boolean(connected) }));
 }
 function publishSSHConnections() {
   publish('sshConnections', { connections: sshConnections() });
@@ -962,12 +965,8 @@ function desktopChat(payload, context = {}) {
 }
 
 const managedTemplates = new Map();
-const actions = {
-  managedInspect: payload => managedSSH.inspect(payload.ref),
-  managedList: payload => managedSSH.list(payload),
-  managedProvision: payload => managedSSH.provision(payload),
-  managedInstall: async payload => {
-    if (!payload.templateId) return managedSSH.install(payload);
+async function managedPayload(payload) {
+    if (!payload.templateId) return payload;
     const template = managedTemplates.get(payload.templateId);
     if (!template || template.owner !== signedInOwner || !token) throw new Error('Reload the library app for the current account.');
     const { validateFieldValues, deploymentEnvironment } = await import('./app-fields.mjs');
@@ -976,8 +975,33 @@ const actions = {
       ...(payload.domain ? { site_url: 'https://' + payload.domain } : {}),
       ...(payload.port ? { app_port: String(payload.port) } : {})
     });
-    return managedSSH.install({ ...payload, env });
+    return { ...payload, env };
+}
+const actions = {
+  managedInspect: payload => managedSSH.inspect(payload.ref),
+  managedList: payload => managedSSH.list(payload),
+  managedRefresh: payload => managedSSH.refresh(payload),
+  managedServices: payload => managedSSH.services(payload),
+  managedServiceAction: payload => managedSSH.serviceAction(payload),
+  managedHealth: payload => managedSSH.health(payload),
+  managedDatabaseBackup: async ({ ref, database, databaseUser = 'transformable' }) => {
+    if (!ref || !['mysql','mongodb'].includes(database) || typeof databaseUser !== 'string' || !/^[a-z][a-z0-9_]{0,30}$/.test(databaseUser)) throw new Error('Invalid database backup.');
+    const target = connection(ref.id, ref.owner);
+    if (activeBatch || managedSSH.hasActive(target.profile) || remoteControl?.hasActiveRuns()) throw new Error('Wait for active host operations to finish.');
+    const name = database === 'mysql' ? 'mysql-dump-all.sh' : 'mongodb-dump.sh';
+    let source = fs.readFileSync(path.join(__dirname,'scripts',name),'utf8');
+    if (database === 'mysql') source = source.replace("mysql_user='forge'", "mysql_user='" + databaseUser + "'");
+    if (!await reviewServerAction(target, 'Create a database backup', source, undefined, { plainText: true })) return { canceled: true };
+    if (connection(ref.id, ref.owner).profile !== target.profile || managedSSH.hasActive(target.profile)) throw new Error('Connection changed or host became busy.');
+    startRunTerminal(target.item, source, name, { owner: target.owner });
+    return { openedTerminal: true };
   },
+  managedDeployPublicKey: payload => managedSSH.deployPublicKey(payload),
+  managedAppRead: payload => managedSSH.appRead(payload),
+  managedProvision: payload => managedSSH.provision(payload),
+  managedInstall: async payload => managedSSH.install(await managedPayload(payload)),
+  managedAppConfig: payload => managedSSH.appConfig(payload),
+  managedConfigure: async payload => managedSSH.configure(await managedPayload(payload)),
   managedAppAction: payload => managedSSH.appAction(payload),
   managedRetry: payload => managedSSH.retry(payload),
   managedStatus: payload => managedSSH.status(payload),
@@ -1016,13 +1040,13 @@ const actions = {
       modelSettings: modelSettings(), appUpdate, sshConnections: sshConnections()
     };
   },
-  login: async ({ email, password, forgeKey, instance, host, rememberMe }) => {
+  login: async ({ email, password, instance, host, rememberMe }) => {
     await restoreLogin;
     if (token || loginPending) throw new Error('This app already has an active or pending sign-in.');
     const origin = instance === 'self-hosted' ? apiOrigin(host) : defaultOrigin;
     loginPending = true;
     try {
-      const login = await api('/api/login', { username: email, password, ...(forgeKey ? { forge_api_key: forgeKey } : {}) }, undefined, origin);
+      const login = await api('/api/login', { username: email, password }, undefined, origin);
       if (!login.access_token || !login.user?.id) throw new Error('Sign-in returned no account token.');
       const [next, profile] = await Promise.all([
         fetchInventory(login.access_token, origin),
@@ -1485,9 +1509,14 @@ const actions = {
     const stop = startProcessMonitor(profile, update => {
       if (processMonitor?.id !== monitorId) return;
       if (update.error) stopProcessMonitor();
+      else if (update.sample && !processMonitor.connected) {
+        processMonitor.connected = true;
+        publishSSHConnections();
+      }
       publish('processMonitor', { monitorId, ...update });
     });
-    processMonitor = { id: monitorId, serverId: id, owner: scopeOwner, stop };
+    processMonitor = { id: monitorId, serverId: id, owner: scopeOwner, connected: false, stop };
+    publishSSHConnections();
   },
   processMonitorStop: ({ monitorId }) => {
     if (processMonitor?.id === monitorId) stopProcessMonitor();
@@ -1937,6 +1966,13 @@ else app.whenReady().then(() => {
         );
         if (!result) throw new Error('Renderer or preload did not initialize.');
         console.log('Electron renderer and preload passed.');
+        if (process.argv.includes('--smoke-apps')) {
+          if (!/^\/(?:private\/)?tmp\//.test(app.getPath('userData'))) throw new Error('Apps smoke test requires an isolated /tmp profile.');
+          const smoke = require('./managed-ui-smoke.cjs');
+          await window.webContents.executeJavaScript('(' + smoke.toString() + ')()');
+          await fsp.writeFile('/tmp/transformable-apps-smoke.png', (await window.webContents.capturePage()).toPNG());
+          console.log('Apps accordion and optional-service controls passed.');
+        }
         setTimeout(() => app.exit(0), 300);
       } catch (error) { console.error(error); app.exit(1); }
     });

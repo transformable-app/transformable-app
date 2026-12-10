@@ -37,7 +37,7 @@ function groupTerminals(terminals, selectedId) {
     terminals.slice(index * terminalsPerPage, (index + 1) * terminalsPerPage));
   return { page, pages, panes: pages[page] || [] };
 }
-const serverTabs = [['chat','Chat',MessageSquare],['terminal','Terminal',TerminalIcon],['processes','Processes',Activity],['files','Files',Folder],['logs','Logs',FileText],['updates','Updates',Layers3],['manage','Provision & apps',Box]];
+const serverTabs = [['chat','Chat',MessageSquare],['terminal','Terminal',TerminalIcon],['processes','Processes',Activity],['files','Files',Folder],['logs','Logs',FileText],['updates','Updates',Layers3],['manage','Apps',Box]];
 const isLocalId = id => id.startsWith('local:');
 const serverTabKey = (owner, id) => `serverTab:${JSON.stringify([isLocalId(id) ? '' : owner, id])}`;
 
@@ -81,8 +81,10 @@ function App() {
   const [deltas, setDeltas] = useState({});
   const [sessions, setSessions] = useState([]);
   const [sshConnections, setSSHConnections] = useState([]);
+  const [sftpConnection, setSFTPConnection] = useState(null);
   const sshStatus = (id, scopeOwner = owner) => {
     const matches = sshConnections.filter(item => item.serverId === id && item.owner === (isLocalId(id) ? '' : scopeOwner));
+    if (sftpConnection?.serverId === id && sftpConnection.owner === (isLocalId(id) ? '' : scopeOwner)) return 'connected';
     return matches.some(item => item.connected) ? 'connected' : matches.length ? 'connecting' : 'disconnected';
   };
   const [openingTerminals, setOpeningTerminals] = useState({});
@@ -626,6 +628,7 @@ function App() {
         }}
         onSave={id => { setScriptId(id); setView('scripts'); }}/>}
       {view === 'files' && server && <Files key={JSON.stringify([fileLocationKey(owner, server), server.local ? profiles[project] : undefined])}
+        connectionOwner={isLocalId(project) ? '' : owner} onConnectionChange={setSFTPConnection}
         server={server} locationKey={fileLocationKey(owner, server)} home={home} openLog={file => {
           setLogSelections(previous => ({ ...previous, [logSelectionKey]: { file, fromFiles: true, launchId: makeId() } }));
           openTab('logs');
@@ -647,7 +650,9 @@ function App() {
         </div>
         {fleetScript && scriptRunner(fleetScript, true)}
       </section>}
-      {view === 'manage' && server && <ManagedServer key={JSON.stringify([owner, project])} server={server} owner={owner} request={request} signedIn={signedIn}/>}
+      {view === 'manage' && server && <ManagedServer key={JSON.stringify([owner, project])} server={server} owner={owner} request={request} signedIn={signedIn} addLocal={addLocal} openBackupFiles={directory => {
+        rememberFileLocation(localStorage, fileLocationKey(owner, server), 'remote', directory); openTab('files');
+      }}/>}
       {view === 'updates' && <Fleet key={project} servers={server ? [server] : []} profiles={profiles} runs={runs} project={project} projectOwner={owner} showError={showError} renderRunTerminal={renderRunTerminal}/>}
       {inServerTerminal && !serverTerminals.length && <div className="tool-empty">
         <TerminalIcon size={32}/><h2>SSH terminal</h2>
@@ -1205,7 +1210,6 @@ function SettingsDialog({ type, close, openRemote, server, profile, light, theme
         defaultValue={apiOrigin !== defaultOrigin ? apiOrigin : ''} placeholder="https://transformable.example.com"/></label>}
       <label>Email<input name="email" type="email" required autoFocus disabled={saving}/></label>
       <label>Password<input name="password" type="password" required disabled={saving}/></label>
-      <label>Forge API key (optional)<input name="forgeKey" type="password" disabled={saving}/></label>
       <label className="remember-login"><input name="rememberMe" type="checkbox" disabled={saving}/> Remember me on this device</label>
     </>}
     {type === 'ssh' && (confirmRemove ? <p>Remove {server.title} from this device and close its SSH sessions? Its chats will move to General Chats. Saved SSH credentials and the remote server will be kept. Signing in again or refreshing servers can restore this entry.</p> : <>
@@ -1404,7 +1408,7 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
   </section>;
 }
 
-function Files({ server, locationKey, home, openLog }) {
+function Files({ server, locationKey, home, openLog, connectionOwner, onConnectionChange }) {
   const [showInfo, setShowInfo] = useState(() => localStorage.getItem('showFileInfo') !== 'false');
   const infoId = useId();
   useEffect(() => { localStorage.setItem('showFileInfo', String(showInfo)); }, [showInfo]);
@@ -1441,12 +1445,14 @@ function Files({ server, locationKey, home, openLog }) {
     try {
       const value = await request(side === 'local' ? 'localList' : 'remoteList', { id: server.id, directory });
       if (listRequests.current[side] !== requestId) return;
+      if (side === 'remote') onConnectionChange({ serverId: server.id, owner: connectionOwner });
       (side === 'local' ? setLocal : setRemote)(value);
       rememberFileLocation(localStorage, locationKey, side, value.directory);
       if (side === 'local') setLocalAccessDirectory(null);
       setSelection(old => ({...old, [side]: null})); setErrors(old => ({...old, [side]: ''}));
     } catch (error) {
       if (listRequests.current[side] !== requestId) return;
+      if (side === 'remote') onConnectionChange(null);
       if (side === 'local' && /permission denied|operation not permitted/i.test(error.message)) {
         setLocalAccessDirectory(directory);
         setErrors(old => ({ ...old, [side]: error.message }));
@@ -1459,7 +1465,11 @@ function Files({ server, locationKey, home, openLog }) {
   useEffect(() => {
     list('local', initialDirectories.local, home);
     list('remote', initialDirectories.remote, '.');
-    return () => { listRequests.current.local++; listRequests.current.remote++; };
+    return () => {
+      listRequests.current.local++;
+      listRequests.current.remote++;
+      onConnectionChange(null);
+    };
   }, []);
   async function chooseLocalFolder() {
     try {

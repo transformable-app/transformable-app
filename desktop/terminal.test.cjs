@@ -13,6 +13,11 @@ function harness() {
     Buffer, URL, AbortSignal, process, setTimeout, clearTimeout, __dirname, controls,
     console: { ...console, info() {} },
     require(name) {
+      if (name === './process-monitor.cjs') return { startProcessMonitor: (_profile, emit) => {
+        const monitor = { emit, stopped: false };
+        controls.monitor = monitor;
+        return () => { monitor.stopped = true; };
+      } };
       if (name === 'electron') return { app: { setPath() {}, getPath: () => '/tmp', setName() {},
         requestSingleInstanceLock: () => false, quit() {}, on() {} } };
       if (name === 'node-pty') return { spawn(binary, args) {
@@ -100,4 +105,40 @@ test('script terminals also permit authentication before running the remote comm
   assert.match(app.controls.launch.args.at(-1), /echo ready/);
   app.controls.onExit({ exitCode: 255 });
   assert.equal((await completion).disconnected, true);
+});
+
+test('process monitoring reports SSH connection only after a sample and clears on stop or failure', () => {
+  const app = harness();
+  const monitorId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  app.actions.processMonitorStart({ id: 'local:test', monitorId });
+  assert.equal(app.sshConnections()[0].connected, false);
+  app.controls.monitor.emit({ sample: { receivedAt: 1234 } });
+  assert.equal(app.sshConnections()[0].connected, true);
+  assert.equal(app.controls.events.filter(event => event.type === 'sshConnections').at(-1).connections[0].connected, true);
+  app.actions.processMonitorStop({ monitorId });
+  assert.equal(app.controls.monitor.stopped, true);
+  assert.equal(app.sshConnections().length, 0);
+
+  app.actions.processMonitorStart({ id: 'local:test', monitorId });
+  app.controls.monitor.emit({ sample: { receivedAt: 1235 } });
+  app.controls.monitor.emit({ error: 'Disconnected' });
+  assert.equal(app.sshConnections().length, 0);
+  assert.equal(app.controls.events.filter(event => event.type === 'sshConnections').at(-1).connections.length, 0);
+});
+
+test('stopping a process monitor retains a connected terminal and ignores samples from a replaced monitor', () => {
+  const app = harness();
+  app.actions.terminalStart({ id: 'local:test' });
+  markConnected(app);
+  const monitorId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  app.actions.processMonitorStart({ id: 'local:test', monitorId });
+  const previous = app.controls.monitor;
+  app.actions.processMonitorStart({ id: 'local:test', monitorId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' });
+  previous.emit({ sample: { receivedAt: 1234 } });
+  assert.equal(app.sshConnections().at(-1).connected, false);
+  app.closeServerSessions(() => true, 'another-account');
+  assert.equal(app.controls.monitor.stopped, false);
+  app.actions.processMonitorStop({ monitorId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' });
+  assert.equal(app.sshConnections().length, 1);
+  assert.equal(app.sshConnections()[0].connected, true);
 });

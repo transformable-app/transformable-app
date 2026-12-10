@@ -1,7 +1,7 @@
 #!/bin/sh
-# Ported from transformable-backend's ForgeRuntimeCollector.
+# Ported from the backend runtime collector.
 # Collect host runtime and PHP configuration metadata with system Python.
-# Forge deployment roots and Laravel advisory evaluation are external to this recipe.
+# Application deployment roots and Laravel advisory evaluation are external to this recipe.
 
 exec timeout 140s /usr/bin/python3 -I - <<'TRANSFORMABLE_RUNTIME_PY'
 import sys
@@ -124,7 +124,7 @@ class Coverage:
 
 
 def safe_version(value):
-    # Dependency specifications can contain authenticated Git URLs. Never send those to Forge logs.
+    # Dependency specifications can contain authenticated Git URLs. Never send those to runtime logs.
     return value if isinstance(value, str) and re.fullmatch(r'[v~^<>=\d][\dA-Za-z.*+^~<>=| -]{0,99}', value) else 'unresolved'
 
 
@@ -414,7 +414,7 @@ def inventory(deployment_roots=(), selected_stage=None, provider_reason=None):
         coverage.deadline = deadline
         row = coverage.stages[stage]
         row['collection_method'] = {'php': 'package_metadata', 'node': 'package_metadata',
-                                    'php_configuration': 'configuration_files', 'applications': 'forge_roots'}[stage]
+                                    'php_configuration': 'configuration_files', 'applications': 'deployment_roots'}[stage]
         def collect(target, callback, command_failure=False):
             if time.monotonic() >= deadline or len(result[stage]) >= RECORD_LIMITS[stage]:
                 limit, value = ('stage_seconds', STAGE_SECONDS) if time.monotonic() >= deadline else ('records', RECORD_LIMITS[stage])
