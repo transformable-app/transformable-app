@@ -69,6 +69,49 @@ Request another focused review after material fixes.
 Report unresolved findings and validation limits at handoff.
 Treat Gemini output as advice, not proof that the code is correct.
 
+## Execution and troubleshooting
+
+Start Gemini from the repository root so `AGENTS.md`, `GEMINI.md`, and changed files remain inside its workspace.
+Run application commands in their prescribed directories.
+Keep headless planning and review in `--approval-mode=plan` with `--prompt`.
+
+### Sandbox and authentication
+
+On this machine, a sandbox run failed with exit 41:
+
+```text
+When using Gemini API, you must specify the GEMINI_API_KEY environment variable.
+```
+
+Approved normal host execution then succeeded with existing CLI authentication, without an API key or authentication changes.
+This observation does not guarantee the same result in every environment.
+
+If the sandbox returns this error, request the runner's standard approval for normal host execution.
+With `exec_command`, retry the same command with `sandbox_permissions=require_escalated`.
+Do not use another tool to bypass approval.
+Do not infer logout or request an API key from this sandbox error alone.
+Do not print authentication settings or secrets.
+If authentication also fails on the host, use the existing interactive Google sign-in workflow as appropriate.
+Do not rotate keys or change authentication settings without authorization.
+
+### Plan-mode tool limits
+
+Plan mode can deny shell, script, or subagent tools.
+If Gemini cannot inspect status or diffs, gather the relevant context in the parent runner.
+Supply sanitized status, diffs, and code through stdin or the prompt.
+Keep the context within the task scope.
+Do not broaden Gemini permissions to overcome these tool limits.
+Never send `.env` files, authentication files, token or key files, raw database rows, or credential output.
+
+### Completion evidence
+
+Wait for process completion and a substantive planning or review response before reporting success.
+For long runs, poll the existing process with the runner's documented API.
+Give progress updates while the process runs.
+Blank output or a hanging interactive session does not establish success.
+If an interactive session hangs, stop it cleanly with Ctrl+C or the runner's documented cancellation method.
+Report a partial review or the exact blocker and omitted step when the response is incomplete.
+
 ## Validation and failures
 
 Use the validation commands required by `AGENTS.md` and the task-specific guide.

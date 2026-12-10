@@ -175,7 +175,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
       <button className="icon" title="Zoom out" onClick={() => zoom(.8)}><ZoomOut size={16}/></button><button className="icon" title="Zoom in" onClick={() => zoom(1.25)}><ZoomIn size={16}/></button><button className="icon" title="Center map" onClick={center}><LocateFixed size={16}/></button>
     </div>
     {error && <div className="infra-error" role="alert">{error}</div>}
-    {graph?.site_inventory?.status === 'failed' && <div className="infra-error" role="status">Site inventory could not be loaded. Refresh to retry.</div>}
+    {graph?.site_inventory?.status === 'failed' && <div className="infra-error" role="status">Site details could not be loaded. Sites from known app records are shown; refresh to retry domain details.</div>}
     {graph?.site_inventory?.status === 'partial' && <div className="infra-error" role="status">Site inventory is incomplete. Some sites may be missing.</div>}
     <div className="infra-workspace"><div className="infra-stage">
       <canvas ref={canvasRef} aria-label="Infrastructure graph. Drag nodes to arrange, drag background to pan, double-click a server resource to open chat."

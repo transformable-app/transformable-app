@@ -17,7 +17,20 @@ async function loadTopology(getTopology, getAppsPage) {
   const servers = new Map(nodes.filter(n => n.type === 'server' && n.server_id != null).map(n => [String(n.server_id), n]));
   const apps = new Map(nodes.filter(n => n.type === 'app' && n.app_id != null && n.server_id != null)
     .map(n => [JSON.stringify([String(n.server_id), String(n.app_id)]), n]));
-  const seen = new Set(nodes.map(n => n.id));
+  // An app is already an authenticated deployment record. Keep its site visible
+  // even if an older deployment cannot serve the separate apps projection.
+  const sites = new Map();
+  for (const app of apps.values()) {
+    const server = servers.get(String(app.server_id));
+    if (!server) continue;
+    const id = `site:${app.server_id}:${app.app_id}`;
+    const site = { id, type: 'site', site_id: app.app_id, app_id: app.app_id, server_id: app.server_id,
+      label: safeText(app.label) || 'Site', attributes: { domain: null, status: null } };
+    nodes.push(site); sites.set(id, site);
+    edges.push({ id: `server_site:${app.server_id}:${app.app_id}`, type: 'server_site', source: server.id, target: id, attributes: {} });
+    edges.push({ id: `app_site:${app.server_id}:${app.app_id}`, type: 'app_site', source: app.id, target: id, attributes: {} });
+  }
+  const seen = new Set();
   let status = 'available';
   try {
     for (let page = 1; ; page++) {
@@ -31,6 +44,13 @@ async function loadTopology(getTopology, getAppsPage) {
         const id = `site:${serverId}:${appId}`;
         if (seen.has(id)) continue;
         const domain = hostname(row.site_url) || hostname(row.website_url);
+        const existing = sites.get(id);
+        if (existing) {
+          existing.label = domain || safeText(row.title) || existing.label;
+          existing.attributes = { domain, status: safeText(row.status) };
+          seen.add(id);
+          continue;
+        }
         nodes.push({ id, type: 'site', site_id: appId, app_id: appId, server_id: serverId,
           label: domain || safeText(row.title) || 'Site', attributes: { domain, status: safeText(row.status) } });
         seen.add(id);

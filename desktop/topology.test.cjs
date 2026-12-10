@@ -34,6 +34,17 @@ test('foreign servers, duplicates and credential URLs cannot leak into the map',
 test('site API failure preserves the graph with visible coverage status', async () => {
   const input = graph();
   const result = await loadTopology(async () => input, async () => { throw new Error('unavailable'); });
-  assert.deepEqual(result.nodes, input.nodes);
+  assert.deepEqual(result.nodes.slice(0, input.nodes.length), input.nodes);
+  assert.equal(result.nodes.at(-1).type, 'site');
+  assert.equal(result.nodes.at(-1).app_id, 2);
+  assert.ok(result.edges.some(e => e.source === 'server:1' && e.target === 'site:1:2'));
   assert.equal(result.site_inventory.status, 'failed');
+});
+test('apps omitted by the secondary inventory retain a site without inventing a domain', async () => {
+  const input = graph(); input.nodes[1].label = 'My website';
+  const result = await loadTopology(async () => input, async () => ({ list: [], last_page: 0 }));
+  const site = result.nodes.find(n => n.type === 'site');
+  assert.equal(site.label, 'My website');
+  assert.equal(site.attributes.domain, null);
+  assert.ok(result.edges.some(e => e.type === 'app_site' && e.target === site.id));
 });
