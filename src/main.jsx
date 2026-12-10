@@ -7,6 +7,7 @@ import { ChatContent, CodeBlock, TerminalOutput } from './ChatContent.jsx';
 import { ProcessMonitor } from './ProcessMonitor.jsx';
 import { CredentialTransfer } from './CredentialTransfer.jsx';
 import { RemoteControlDialog } from './RemoteControl.jsx';
+import { ManagedServer } from './ManagedServer.jsx';
 import { ServerLogs } from './ServerLogs.jsx';
 import { TerminalAction } from './TerminalAction.jsx';
 import { commandReplay } from './chatRetry.js';
@@ -36,7 +37,7 @@ function groupTerminals(terminals, selectedId) {
     terminals.slice(index * terminalsPerPage, (index + 1) * terminalsPerPage));
   return { page, pages, panes: pages[page] || [] };
 }
-const serverTabs = [['chat','Chat',MessageSquare],['terminal','Terminal',TerminalIcon],['processes','Processes',Activity],['files','Files',Folder],['logs','Logs',FileText],['updates','Updates',Layers3]];
+const serverTabs = [['chat','Chat',MessageSquare],['terminal','Terminal',TerminalIcon],['processes','Processes',Activity],['files','Files',Folder],['logs','Logs',FileText],['updates','Updates',Layers3],['manage','Provision & apps',Box]];
 const isLocalId = id => id.startsWith('local:');
 const serverTabKey = (owner, id) => `serverTab:${JSON.stringify([isLocalId(id) ? '' : owner, id])}`;
 
@@ -79,6 +80,11 @@ function App() {
     ['queued', 'streaming', 'awaiting_approval'].includes(chat.generation?.status)).map(chat => [chat.id, true])) };
   const [deltas, setDeltas] = useState({});
   const [sessions, setSessions] = useState([]);
+  const [sshConnections, setSSHConnections] = useState([]);
+  const sshStatus = (id, scopeOwner = owner) => {
+    const matches = sshConnections.filter(item => item.serverId === id && item.owner === (isLocalId(id) ? '' : scopeOwner));
+    return matches.some(item => item.connected) ? 'connected' : matches.length ? 'connecting' : 'disconnected';
+  };
   const [openingTerminals, setOpeningTerminals] = useState({});
   const terminalRequests = useRef(new Map());
   const activeTerminalServer = useRef('');
@@ -189,6 +195,7 @@ function App() {
   useEffect(() => {
     if (!bridge) return;
     let receivedAppUpdate = false;
+    let receivedSSHConnections = false;
     request('initialize').then(result => {
       setHome(result.home);
       setChats(result.chats);
@@ -204,10 +211,15 @@ function App() {
       setDefaultOrigin(result.defaultOrigin);
       setModelSettings(result.modelSettings);
       setDashboard(result.dashboard);
+      if (!receivedSSHConnections) setSSHConnections(result.sshConnections || []);
       if (!receivedAppUpdate) setAppUpdate(result.appUpdate);
       setReady(true);
     }).catch(showError);
     return bridge.subscribe(event => {
+      if (event.type === 'sshConnections') {
+        receivedSSHConnections = true;
+        setSSHConnections(event.connections);
+      }
       if (event.type === 'appUpdate') {
         receivedAppUpdate = true;
         setAppUpdate(event.update);
@@ -512,7 +524,7 @@ function App() {
     const active = !backupOwner || backupOwner === owner;
     return items.filter(item => item.title?.toLowerCase().includes(filter.toLowerCase())).map(item => <div key={item.id}>
       <div className={'project ' + (active && inServer && project === item.id ? 'selected' : '')}>
-        <button title={item.title} disabled={backupPending} onClick={() => backupOwner ? openBackup(backupOwner, item.id) : select(item.id)}><Server size={15}/><span className="server-name">{item.title}</span></button>
+        <button title={`${item.title} · SSH ${sshStatus(item.id, backupOwner || owner)}`} disabled={backupPending} onClick={() => backupOwner ? openBackup(backupOwner, item.id) : select(item.id)}><Server size={15} className={sshStatus(item.id, backupOwner || owner) === 'connected' ? 'ssh-connected' : undefined}/><span className="server-name">{item.title}</span></button>
         <button title="New server chat" disabled={backupPending} onClick={() => backupOwner ? openBackup(backupOwner, item.id, true) : newChat(item.id)}><Plus size={14}/></button>
         {item.local && <button type="button" className="icon sidebar-action" title="Remove local server"
           aria-label={`Remove local server ${item.title}`} onClick={() => {
@@ -578,9 +590,9 @@ function App() {
     </aside>
     <main>
       <header className={inServer ? 'server-header' : undefined}>
-        <div className="heading">{inDashboard ? <LayoutDashboard size={18}/> : inScripts ? <FileCode2 size={18}/> : view === 'fleet' || inFleetTerminal ? <Layers3 size={18}/> : server ? <Server size={18}/> : <MessageSquare size={18}/>}
+        <div className="heading">{inDashboard ? <LayoutDashboard size={18}/> : inScripts ? <FileCode2 size={18}/> : view === 'fleet' || inFleetTerminal ? <Layers3 size={18}/> : server ? <Server size={18} className={sshStatus(project) === 'connected' ? 'ssh-connected' : undefined}/> : <MessageSquare size={18}/>}
           <span>{inDashboard ? 'Dashboard' : inScripts ? 'Scripts' : inFleetTerminal ? fleetTerminals[0]?.name || 'Fleet terminals' : view === 'fleet' ? 'Fleet Scripts' : server?.title || 'General chat'}</span>
-          {inServer && <small className={configured ? 'connected' : ''}>{configured ? 'SSH connected' : 'SSH setup required'}</small>}
+          {inServer && <small className={sshStatus(project) === 'connected' ? 'connected' : ''}>{!configured ? 'SSH setup required' : { connected: 'SSH connected', connecting: 'SSH connecting', disconnected: 'SSH disconnected' }[sshStatus(project)]}</small>}
         </div>
         {inFleetTerminal && <nav><button className="tab" onClick={() => setView(fleetReturnView.current)}>Back</button></nav>}
         {inServer && <nav>{serverTabs.map(([value,label,Icon]) =>
@@ -635,6 +647,7 @@ function App() {
         </div>
         {fleetScript && scriptRunner(fleetScript, true)}
       </section>}
+      {view === 'manage' && server && <ManagedServer key={JSON.stringify([owner, project])} server={server} owner={owner} request={request} signedIn={signedIn}/>}
       {view === 'updates' && <Fleet key={project} servers={server ? [server] : []} profiles={profiles} runs={runs} project={project} projectOwner={owner} showError={showError} renderRunTerminal={renderRunTerminal}/>}
       {inServerTerminal && !serverTerminals.length && <div className="tool-empty">
         <TerminalIcon size={32}/><h2>SSH terminal</h2>

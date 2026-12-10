@@ -291,3 +291,47 @@ Before retrying, verify the SSH profile and the host key with system OpenSSH.
 If chat cannot connect, verify that the model server runs at the configured API base URL.
 
 If the model list is empty, load a model or enter its ID in **Default chat model**.
+
+## Direct SSH provisioning and apps
+
+Open a server's **Provision & apps** tab to inspect prerequisites and review server setup.
+Use a clean Ubuntu 24.04 or 26.04 host with an existing root SSH connection.
+Open Terminal first to verify the host key and configure key or agent authentication.
+Password-only background provisioning is not available in this release.
+
+Setup installs Nginx, certificate renewal, Docker, and Portainer or Komodo.
+Portainer uses rootless Docker with a local `forge` service user.
+Komodo uses system Docker.
+The local service user does not connect the host to Laravel Forge.
+Existing Forge hosts and pre-existing Docker/Nginx installations cannot use automatic bootstrap.
+
+Before setup, point the manager domain to the host and allow incoming HTTP and HTTPS.
+The manager listens on localhost behind Nginx.
+Set an admin password of at least 12 characters.
+Desktop asks for approval before it starts an operation.
+
+For app installation, supply a trusted Compose definition and environment file.
+Bind proxied service ports to `127.0.0.1`.
+An optional domain enables Nginx and ACME certificate setup.
+A Transformable login enables library browsing and template retrieval.
+Library templates can require configuration or setup hooks that Desktop does not yet provide.
+Review the selected architecture and environment before installation.
+
+Desktop encrypts saved deployment definitions and environment values through the operating system's secure storage.
+The server keeps operation scripts and deployment files with restricted permissions.
+Operation history survives Desktop restarts.
+Select an operation to reconnect and read its remote status.
+Lost launch responses do not automatically launch another operation.
+Retries require a known terminal result and explicit approval.
+Cancel requests stop between stages; they do not kill an active package operation.
+
+Redeploy uses the saved Compose definition.
+Remove retains named volumes and bind-mounted data.
+Remote setup stages can continue while Desktop is closed.
+Desktop must reconnect to observe completion.
+
+This implementation does not yet provide app-consistent backup/restore, managed image upgrades,
+full app-specific hooks, automatic inventory synchronization, or cloud-provider VM creation.
+Direct SSH provisioning does not replace Forge management in the web Dashboard.
+The generated setup scripts have automated shell checks and fake-transport tests.
+Disposable Ubuntu and live manager validation remain required before production use.

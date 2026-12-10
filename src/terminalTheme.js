@@ -24,7 +24,6 @@ export const terminalTheme = {
 };
 
 export const terminalThemes = [
-  { id: 'default', name: 'Default', colors: terminalTheme },
   {
     id: 'transformable', name: 'Transformable',
     colors: {
@@ -36,6 +35,7 @@ export const terminalThemes = [
       brightBlue: '#bfdbfe', brightMagenta: '#e9d5ff', brightCyan: '#a5f3fc', brightWhite: '#ffffff',
     },
   },
+  { id: 'default', name: 'Classic', colors: terminalTheme },
   {
     id: 'windy', name: 'Windy',
     // Color components from Default-terminal.json, rounded to 8-bit RGB.

@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { profileArgs, remoteList, remotePath, ssh, readRemote, remoteMetadata, transferFile, withTemp } = require('./transport.cjs');
 const updates = require('./updates.cjs');
+const { createManagedSSH } = require('./managed-ssh.cjs');
 const { checkAppUpdate } = require('./app-update.cjs');
 const { updateScripts, suggestedScript, library, sourceLimit, rebootScript, scriptPreflight } = require('./scripts.cjs');
 const { checkScriptPreflight } = require('./script-preflight.cjs');
@@ -39,6 +40,7 @@ const terminalChecks = new Map([
 ]);
 const transfers = new Map();
 const scriptReviews = new Map();
+let managedSSH;
 let window, state, storage, token, owner, inventory = new Map(), activeBatch;
 // The API login is independent of the account selected for SSH operations.
 let signedInOwner, signedInInventory = new Map();
@@ -408,6 +410,12 @@ function startRemoteProcessMonitor(target, emit) {
     }
   };
 }
+function sshConnections() {
+  return [...terminals.values()].map(({ serverId, owner, connected }) => ({ serverId, owner, connected: Boolean(connected) }));
+}
+function publishSSHConnections() {
+  publish('sshConnections', { connections: sshConnections() });
+}
 function closeServerSessions(matches, scopeOwner) {
   const inScope = sessionOwner => scopeOwner === undefined || sessionOwner === scopeOwner;
   logRecorder?.stopMatching(scope => matches(scope.id) && inScope(scope.owner));
@@ -418,6 +426,7 @@ function closeServerSessions(matches, scopeOwner) {
       terminals.delete(terminalId);
     }
   }
+  publishSSHConnections();
   for (const [terminalId, { serverId, owner: sessionOwner }] of pendingTerminalOutput) {
     if (matches(serverId) && inScope(sessionOwner)) pendingTerminalOutput.delete(terminalId);
   }
@@ -433,6 +442,7 @@ function fleetTargetName(target) {
 }
 async function runSavedScript(script, { item, profile, owner: targetOwner = owner }, includeAccount, signal, { chatId, run, preflight, scriptOwner = owner } = {}) {
   const key = fleetKey(item.id, targetOwner);
+  if (managedSSH?.hasActive(profile)) throw new Error('A managed operation is active on this host.');
   if (!run?.remote && (remoteScriptTargets.has(key) || remoteControl?.ownsRunningTarget(key))) throw new Error('A mobile script is already running on this server.');
   if (run?.remote && (activeBatch || runningScriptTargets.has(key) || [...terminals.values()].some(session =>
     session.scriptRunning && sameConnection(session.profile, profile)))) throw new Error('This server already has an active desktop script or batch.');
@@ -557,6 +567,7 @@ async function batch(ids, parallel, refs) {
       : owner === signedInOwner && ids.some(id => !isLocalId(id)))) await refreshInventory();
     const seen = new Set();
     const targets = selectedConnections(ids, refs);
+    if (targets.some(target => managedSSH?.hasActive(target.profile))) throw new Error('A selected host has an active managed operation.');
     for (const { profile } of targets) {
       const key = [profile.host.toLowerCase(), profile.port || 22].join(':');
       if (seen.has(key)) throw new Error('Two selected servers share an SSH target.');
@@ -679,7 +690,7 @@ function startTerminal(id, { source, name, onOutput, owner: scopeOwner = owner, 
   const marker = '\x1b]' + markerName;
   const hasScript = source !== undefined;
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-  const wrapper = [`export SUDO_PROMPT="$(printf "\\033]${markerName}sudo\\007")"`];
+  const wrapper = [`printf '\\033]${markerName}ready\\007'`, `export SUDO_PROMPT="$(printf "\\033]${markerName}sudo\\007")"`];
   if (hasScript) {
     // Run the script as a child so it can exit without replacing the wrapper.
     wrapper.push(
@@ -722,6 +733,7 @@ function startTerminal(id, { source, name, onOutput, owner: scopeOwner = owner, 
   const session = { terminal, serverId: id, owner: isLocalId(id) ? '' : scopeOwner, runId, profile,
     sudoPrompt: null, allowSavedSudo, sudoAttempts: 0, scriptRunning: hasScript };
   terminals.set(terminalId, session);
+  publishSSHConnections();
   pendingTerminalOutput.set(terminalId, { serverId: id, owner: session.owner, data: '' });
   function output(data) {
     remoteControl?.terminalData(terminalId, data);
@@ -755,9 +767,13 @@ function startTerminal(id, { source, name, onOutput, owner: scopeOwner = owner, 
         terminalOutput(pending.slice(0, start));
         pending = pending.slice(start);
         const end = pending.indexOf('\x07', marker.length);
-        if (end < 0 && pending.length < marker.length + 5) break;
+        if (end < 0 && pending.length <= marker.length + 5) break;
         const message = end < 0 ? '' : pending.slice(marker.length, end);
-        if (scriptRunning && /^\d{3}$/.test(message)) {
+        if (message === 'ready') {
+          session.connected = true;
+          publishSSHConnections();
+          pending = pending.slice(end + 1);
+        } else if (scriptRunning && /^\d{3}$/.test(message)) {
           scriptRunning = false;
           session.scriptRunning = false;
           resolve({ exitCode: Number(message) });
@@ -776,6 +792,7 @@ function startTerminal(id, { source, name, onOutput, owner: scopeOwner = owner, 
       log('exited', { exitCode, signal });
       setSudoPrompt(terminalId, session, null);
       terminals.delete(terminalId);
+      publishSSHConnections();
       terminalOutput(pending);
       output('\r\nSSH exited (' + exitCode + ')\r\n');
       remoteControl?.terminalExit(terminalId, { exitCode, signal });
@@ -944,7 +961,46 @@ function desktopChat(payload, context = {}) {
     ? 'This is a remote conversation. Only command and runScript proposals are available, subject to device permissions and explicit action approval on the requesting device or desktop. File access, script reads, script creation, and script editing are unavailable. Never claim an action ran without an execution result.' : '' });
 }
 
+const managedTemplates = new Map();
 const actions = {
+  managedInspect: payload => managedSSH.inspect(payload.ref),
+  managedList: payload => managedSSH.list(payload),
+  managedProvision: payload => managedSSH.provision(payload),
+  managedInstall: async payload => {
+    if (!payload.templateId) return managedSSH.install(payload);
+    const template = managedTemplates.get(payload.templateId);
+    if (!template || template.owner !== signedInOwner || !token) throw new Error('Reload the library app for the current account.');
+    const { validateFieldValues, deploymentEnvironment } = await import('./app-fields.mjs');
+    const values = validateFieldValues(template.fields, payload.fieldValues);
+    const env = deploymentEnvironment(template.environment, payload.env, values, {
+      ...(payload.domain ? { site_url: 'https://' + payload.domain } : {}),
+      ...(payload.port ? { app_port: String(payload.port) } : {})
+    });
+    return managedSSH.install({ ...payload, env });
+  },
+  managedAppAction: payload => managedSSH.appAction(payload),
+  managedRetry: payload => managedSSH.retry(payload),
+  managedStatus: payload => managedSSH.status(payload),
+  managedLibrary: async ({ search = '' }) => {
+    if (!token) throw new Error('Sign in to browse the Transformable library.');
+    const data = await api('/api/apps/library', { search: String(search).slice(0, 120), page: 1, limit: 100 }, token, state.apiOrigin ?? defaultOrigin);
+    return { list: (data.list || []).map(item => ({ name: item.name, slug: item.slug, description: item.description })) };
+  },
+  managedTemplate: async ({ slug }) => {
+    if (!token || typeof slug !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(slug)) throw new Error('Sign in and select a library app.');
+    const origin = state.apiOrigin ?? defaultOrigin;
+    const scopeOwner = signedInOwner, bearer = token;
+    const data = await api('/api/apps/library/app', { slug }, bearer, origin);
+    const definitions = await api('/api/apps/types/fields', { id: data.id }, bearer, origin);
+    if (scopeOwner !== signedInOwner || origin !== (state.apiOrigin ?? defaultOrigin)) throw new Error('Account changed. Select the app again.');
+    const { normalizeFields } = await import('./app-fields.mjs');
+    const fields = normalizeFields(definitions.fields || [], slug);
+    const templateId = randomUUID();
+    if (managedTemplates.size >= 100) managedTemplates.delete(managedTemplates.keys().next().value);
+    const environment = data.stack_environment_defaults || '';
+    managedTemplates.set(templateId, { owner: scopeOwner, fields, environment });
+    return { templateId, fields, name: data.name, compose: data.stack_docker_compose || '', composeArm64: data.stack_docker_compose_arm64 || '', environment, source: origin, revision: data.updated_at || null };
+  },
   remoteStatus: () => remoteService().status(),
   remoteConfigure: payload => remoteService().configure(payload),
   remoteInvite: () => remoteService().invite(),
@@ -957,7 +1013,7 @@ const actions = {
       home: app.getPath('home'), chats: state.chats, scripts: scriptList(), scriptSourceLimit: sourceLimit,
       apiOrigin: state.apiOrigin ?? defaultOrigin, defaultOrigin, dashboard, local: localInventory(), runs: runHistory(),
       account: accountInventory(), signedIn: Boolean(token), companyName, loginNotice: token ? undefined : loginNotice,
-      modelSettings: modelSettings(), appUpdate
+      modelSettings: modelSettings(), appUpdate, sshConnections: sshConnections()
     };
   },
   login: async ({ email, password, forgeKey, instance, host, rememberMe }) => {
@@ -1189,6 +1245,7 @@ const actions = {
     return publicProfile(profile);
   },
   saveLocalServer: ({ id, title, host, user, port, sudoPassword, removeSudoPassword, systemPrompt }) => {
+    if (id && managedSSH?.hasActive(connection(id).profile)) throw new Error('Refresh and finish the managed operation before editing this server.');
     if (activeBatch && id) throw new Error('Wait for the batch to finish before editing this server.');
     if (id && (!isLocalId(id) || !state.local.servers[id])) throw new Error('Local server is unavailable.');
     title = typeof title === 'string' ? title.trim() : '';
@@ -1246,6 +1303,7 @@ const actions = {
     const servers = state.local.servers;
     if (!isLocalId(id) || !servers[id]) throw new Error('Local server is unavailable.');
     const previous = servers[id];
+    if (managedSSH?.hasActive(previous.profile)) throw new Error('Finish the managed operation before removing this server.');
     delete servers[id];
     try { save(); }
     catch (error) { servers[id] = previous; throw error; }
@@ -1502,6 +1560,7 @@ const actions = {
     pendingTerminalOutput.delete(terminalId);
     const session = terminals.get(terminalId);
     terminals.delete(terminalId);
+    publishSSHConnections();
     session?.terminal.kill();
   },
   batch: ({ ids = [], targets, parallel }) => batch(ids, parallel === true, targets),
@@ -1716,6 +1775,27 @@ else app.whenReady().then(() => {
       if (['Starting','Refreshing indexes','Checking proposed changes','Installing','Verifying'].includes(row.phase)) row.phase = 'Outcome unknown';
     }
   }
+  managedSSH = createManagedSSH({
+    directory: path.join(app.getPath('userData'), 'managed-ssh'), connection,
+    async inspectInteractive(ref, source) {
+      const target = connection(ref.id, ref.owner);
+      let output = '';
+      const session = startRunTerminal(target.item, source, 'Inspect prerequisites', {
+        owner: target.owner, onOutput: chunk => { output = (output + chunk).slice(-128 * 1024); }
+      });
+      const result = await session.completion;
+      if (result.disconnected || result.signal) throw new Error('Interactive inspection disconnected before completion. Read its terminal output and reconnect.');
+      if (result.exitCode !== 0) throw new Error('Interactive inspection exited with status ' + result.exitCode + '. Read its terminal output.');
+      return { output, interactive: true };
+    },
+    encrypt(value) {
+      if (!secureStorageAvailable()) throw new Error('Secure storage is required for saved deployment configuration.');
+      return safeStorage.encryptString(value).toString('base64');
+    },
+    decrypt: value => safeStorage.decryptString(Buffer.from(value, 'base64')),
+    busy: profile => Boolean(activeBatch || [...terminals.values()].some(item => item.scriptRunning && sameConnection(item.profile, profile)) || remoteControl?.hasActiveRuns()),
+    approve: async detail => (await dialog.showMessageBox(window, { type: 'warning', title: 'Review SSH operation', message: 'Run this operation on the selected server?', detail, buttons: ['Cancel', 'Run operation'], defaultId: 0, cancelId: 0, noLink: true })).response === 1
+  });
   restoreLogin = restoreRememberedLogin();
   try {
     remoteChat = createRemoteChat({

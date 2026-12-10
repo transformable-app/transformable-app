@@ -325,3 +325,24 @@ pre.terminal-output{
 .remote-qr-instructions ol { padding-left: 20px; margin: 14px 0; font-size: 13px; line-height: 1.7; }
 .remote-qr-instructions li + li { margin-top: 8px; }
 .remote-invitation > details > label { display: block; margin: 12px 0; }
+
+.managed-workspace { overflow: auto; padding: 28px; display: grid; gap: 20px; }
+.managed-workspace > header { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.managed-workspace h2 { margin: 6px 0; font-size: 26px; }
+.managed-workspace p { line-height: 1.6; opacity: .8; }
+.managed-columns { display: grid; grid-template-columns: minmax(240px, .8fr) minmax(320px, 1.2fr); gap: 20px; align-items: start; }
+.managed-card { border: 1px solid var(--line); border-radius: 12px; padding: 22px; background: var(--surface); min-width: 0; }
+.managed-card h3 { margin: 0 0 14px; }
+.managed-card label { display: grid; gap: 7px; margin: 14px 0; font-size: 13px; }
+.managed-card input, .managed-card textarea, .managed-card select { width: 100%; background: var(--base); color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 10px; }
+.managed-card textarea { resize: vertical; font-family: monospace; }
+.managed-row { display: flex; gap: 12px; justify-content: space-between; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.managed-row > div:last-child { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.managed-output { max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 6px; }
+@media(max-width:1100px) { .managed-columns { grid-template-columns: 1fr; } }
+
+.managed-workspace > header { height: auto; min-height: 90px; padding: 0 0 16px; -webkit-app-region: no-drag; }
+.managed-fields { border: 1px solid var(--line); border-radius: 8px; padding: 4px 16px 12px; margin: 20px 0; }
+.managed-fields legend { color: var(--accent); padding: 0 6px; font-weight: 700; }
+.managed-secret-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.project svg.ssh-connected,.heading svg.ssh-connected{color:var(--success)}
