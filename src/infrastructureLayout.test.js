@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { arrangeNodes, layoutStorageKey, readMapLayout, writeMapLayout, clearMapLayout } from './infrastructureLayout.js';
+import { arrangeNodes, filterVisibleNodes, fitViewport, layoutStorageKey, readMapLayout, writeMapLayout, clearMapLayout } from './infrastructureLayout.js';
 import { stepLayout } from './infrastructurePhysics.js';
 const storage = () => {
   const values = new Map();
@@ -46,4 +46,27 @@ test('invalid or inaccessible storage cannot corrupt the layout', () => {
   assert.deepEqual(readMapLayout(unavailable, key).positions, {});
   assert.doesNotThrow(() => writeMapLayout(unavailable, key, {}));
   assert.doesNotThrow(() => clearMapLayout(unavailable, key));
+});
+
+test('legend type filters compose with resource search', () => {
+  const nodes = [
+    { id: 'server:1', type: 'server', label: 'Web host' },
+    { id: 'app:1', type: 'app', label: 'Storefront' },
+    { id: 'site:1', type: 'site', label: 'Storefront', attributes: { domain: 'shop.example' } },
+  ];
+  assert.deepEqual(filterVisibleNodes(nodes, '', new Set(['app'])).map(node => node.id), ['server:1', 'site:1']);
+  assert.deepEqual(filterVisibleNodes(nodes, 'shop.example', new Set()).map(node => node.id), ['site:1']);
+  assert.deepEqual(filterVisibleNodes(nodes, 'storefront', new Set(['site'])).map(node => node.id), ['app:1']);
+});
+
+test('fitViewport centers and scales visible nodes into the current stage', () => {
+  const nodes = [{ id: 'a', type: 'server', x: -120, y: -60 }, { id: 'b', type: 'app', x: 160, y: 100 }];
+  const viewport = fitViewport(nodes, 900, 600);
+  assert.ok(viewport.scale > .2 && viewport.scale <= 2.5);
+  for (const node of nodes) {
+    const x = viewport.x + node.x * viewport.scale, y = viewport.y + node.y * viewport.scale;
+    assert.ok(x > 0 && x < 900);
+    assert.ok(y > 0 && y < 600);
+  }
+  assert.deepEqual(fitViewport([], 800, 500), { x: 400, y: 250, scale: 1 });
 });

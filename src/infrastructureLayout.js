@@ -1,3 +1,5 @@
+import { nodeRadius } from './infrastructurePhysics.js';
+
 export const layoutStorageKey = account => account ? `infrastructureMapLayout:${JSON.stringify(account)}` : null;
 const point = value => value && Number.isFinite(value.x) && Number.isFinite(value.y);
 export function readMapLayout(storage, key) {
@@ -30,4 +32,22 @@ export function arrangeNodes(resources, previous = [], saved = {}) {
       y: old?.y ?? position?.y ?? Math.sin(angle) * radius,
       vx: old?.vx ?? 0, vy: old?.vy ?? 0, fixed: old?.fixed ?? Boolean(position) };
   });
+}
+
+export function filterVisibleNodes(nodes, query = '', hiddenTypes = new Set()) {
+  const q = query.trim().toLowerCase();
+  return nodes.filter(node => !hiddenTypes.has(node.type) && (!q ||
+    [node.label, node.type, ...Object.values(node.attributes || {})]
+      .some(value => String(value ?? '').toLowerCase().includes(q))));
+}
+
+export function fitViewport(nodes, width, height) {
+  if (!nodes.length || width <= 0 || height <= 0) return { x: width / 2, y: height / 2, scale: 1 };
+  const minX = Math.min(...nodes.map(node => node.x - nodeRadius(node) - 8));
+  const maxX = Math.max(...nodes.map(node => node.x + nodeRadius(node) + 188));
+  const minY = Math.min(...nodes.map(node => node.y - nodeRadius(node) - 8));
+  const maxY = Math.max(...nodes.map(node => node.y + nodeRadius(node) + 8));
+  const contentWidth = Math.max(1, maxX - minX), contentHeight = Math.max(1, maxY - minY);
+  const scale = Math.min(2.5, Math.max(.2, Math.min((width - 32) / contentWidth, (height - 74) / contentHeight)));
+  return { x: width / 2 - ((minX + maxX) / 2) * scale, y: (height - 54) / 2 - ((minY + maxY) / 2) * scale, scale };
 }
