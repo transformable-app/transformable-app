@@ -7,6 +7,7 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 const { profileArgs, remoteList, remotePath, ssh, readRemote, remoteMetadata, transferFile, withTemp } = require('./transport.cjs');
 const updates = require('./updates.cjs');
 const { createManagedSSH } = require('./managed-ssh.cjs');
+const { loadTopology } = require('./topology.cjs');
 const { checkAppUpdate } = require('./app-update.cjs');
 const { updateScripts, suggestedScript, library, sourceLimit, rebootScript, scriptPreflight } = require('./scripts.cjs');
 const { checkScriptPreflight } = require('./script-preflight.cjs');
@@ -989,7 +990,10 @@ const actions = {
   topology: async () => {
     if (!token || !signedInOwner) throw new Error('Connect transformable.app to load the infrastructure map.');
     const bearer = token, accountOwner = signedInOwner, origin = state.apiOrigin ?? defaultOrigin;
-    const result = await apiGet('/api/servers/topology', bearer, origin);
+    const result = await loadTopology(
+      () => apiGet('/api/servers/topology', bearer, origin),
+      page => apiGet(`/api/apps/index?projection=mobile&page=${page}&limit=100`, bearer, origin)
+    );
     if (bearer !== token || accountOwner !== signedInOwner) throw new Error('Account changed. Reload the infrastructure map.');
     if (result?.schema_version !== 1 || !Array.isArray(result.nodes) || !Array.isArray(result.edges)) throw new Error('Invalid infrastructure map response.');
     return result;

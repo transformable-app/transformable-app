@@ -129,12 +129,14 @@ export function InfrastructureMap({ request, companyName, signedIn, onOpenServer
   }
   function openNodeChat(node) { if (node?.server_id != null) onOpenServerChat(String(node.server_id)); }
   return <section className="infra-map">
-    <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources{coverage?.status ? ` · ${coverage.status} coverage` : ''}</p></div>
+    <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources · {graph?.nodes.filter(n => n.type === 'site').length || 0} sites{coverage?.status ? ` · ${coverage.status} coverage` : ''}</p></div>
       <label className="infra-search"><Search size={15}/><input aria-label="Search infrastructure" placeholder="Search resources…" value={query} onChange={e => setQuery(e.target.value)}/></label>
       <button className="nav" onClick={load} disabled={loading || !signedIn}><RotateCw size={15}/>{loading ? 'Loading' : 'Refresh'}</button>
       <button className="icon" title="Zoom out" onClick={() => zoom(.8)}><ZoomOut size={16}/></button><button className="icon" title="Zoom in" onClick={() => zoom(1.25)}><ZoomIn size={16}/></button><button className="icon" title="Center map" onClick={center}><LocateFixed size={16}/></button>
     </div>
     {error && <div className="infra-error" role="alert">{error}</div>}
+    {graph?.site_inventory?.status === 'failed' && <div className="infra-error" role="status">Site inventory could not be loaded. Refresh to retry.</div>}
+    {graph?.site_inventory?.status === 'partial' && <div className="infra-error" role="status">Site inventory is incomplete. Some sites may be missing.</div>}
     <div className="infra-workspace"><div className="infra-stage">
       <canvas ref={canvasRef} aria-label="Infrastructure graph. Drag nodes to arrange, drag background to pan, double-click a server resource to open chat."
         onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp} onLostPointerCapture={() => { gesture.current = null; }}
