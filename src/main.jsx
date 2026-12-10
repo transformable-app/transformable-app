@@ -1,6 +1,6 @@
 import React, { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, Archive, ArchiveRestore, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpFromLine, Box, Check, ChevronDown, Copy, FileCode2, FileText, Flame, Folder, HardDrive, Info, KeyRound, LayoutDashboard, Layers3, ListX, MessageSquare, Plus, RotateCw, Search, Server, Settings, Square, Terminal as TerminalIcon, Trash2, TriangleAlert, X } from 'lucide-react';
+import { Activity, Archive, ArchiveRestore, ArrowDownToLine, ArrowRight, ArrowUp, ArrowUpFromLine, Box, Check, ChevronDown, Copy, FileCode2, FileText, Flame, Folder, HardDrive, Info, KeyRound, LayoutDashboard, Layers3, ListX, MessageSquare, Network, Plus, RotateCw, Search, Server, Settings, Square, Terminal as TerminalIcon, Trash2, TriangleAlert, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { ChatContent, CodeBlock, TerminalOutput } from './ChatContent.jsx';
@@ -8,6 +8,7 @@ import { ProcessMonitor } from './ProcessMonitor.jsx';
 import { CredentialTransfer } from './CredentialTransfer.jsx';
 import { RemoteControlDialog } from './RemoteControl.jsx';
 import { ManagedServer } from './ManagedServer.jsx';
+import { InfrastructureMap } from './InfrastructureMap.jsx';
 import { ServerLogs } from './ServerLogs.jsx';
 import { TerminalAction } from './TerminalAction.jsx';
 import { commandReplay } from './chatRetry.js';
@@ -401,17 +402,25 @@ function App() {
       if (inDashboard) select('');
     }
   }
-  async function openBackup(backupOwner, id, createChat = false) {
+  async function openBackup(backupOwner, id, createChat = false, forceChat = false) {
     if (backupPending) return;
     setBackupPending(true);
     try {
+      let targetChats = chats;
       if (backupOwner !== owner) {
         const result = await request('selectBackup', { owner: backupOwner });
         if (result.canceled) return;
         applyBackupResult(result);
+        targetChats = result.chats || [];
       }
       if (createChat) newChat(id, '', backupOwner);
-      else select(id, '', backupOwner);
+      else {
+        select(id, '', backupOwner);
+        if (forceChat) {
+          setChatId(targetChats.find(chat => chat.project === id && chat.owner === backupOwner)?.id || '');
+          openTab('chat', id, backupOwner);
+        }
+      }
     } catch (error) { showError(error); }
     finally { setBackupPending(false); }
   }
@@ -549,6 +558,7 @@ function App() {
       <button className="new" onClick={() => newChat()}><Plus size={17}/> New chat</button>
       {signedIn && <button className={'nav ' + (inDashboard ? 'selected' : '')} aria-current={inDashboard ? 'page' : undefined}
         disabled={!dashboard} onClick={() => { setDashboardOpened(true); setView('dashboard'); }}><LayoutDashboard size={17}/> Dashboard</button>}
+      <button className={'nav ' + (view === 'infrastructure' ? 'selected' : '')} onClick={() => setView('infrastructure')}><Network size={17}/> Infrastructure Map</button>
       <button className={'nav ' + (view === 'fleet' ? 'selected' : '')} onClick={() => setView('fleet')}><Layers3 size={17}/> Fleet Scripts</button>
       <div className="side-label">SERVERS</div>
       {(!!servers.length || backups.some(backup => backup.servers.length)) && <label className="search"><Search size={14}/><input aria-label="Find a server" placeholder="Find a server" value={filter} onChange={event => setFilter(event.target.value)}/></label>}
@@ -592,8 +602,8 @@ function App() {
     </aside>
     <main>
       <header className={inServer ? 'server-header' : undefined}>
-        <div className="heading">{inDashboard ? <LayoutDashboard size={18}/> : inScripts ? <FileCode2 size={18}/> : view === 'fleet' || inFleetTerminal ? <Layers3 size={18}/> : server ? <Server size={18} className={sshStatus(project) === 'connected' ? 'ssh-connected' : undefined}/> : <MessageSquare size={18}/>}
-          <span>{inDashboard ? 'Dashboard' : inScripts ? 'Scripts' : inFleetTerminal ? fleetTerminals[0]?.name || 'Fleet terminals' : view === 'fleet' ? 'Fleet Scripts' : server?.title || 'General chat'}</span>
+        <div className="heading">{inDashboard ? <LayoutDashboard size={18}/> : inScripts ? <FileCode2 size={18}/> : view === 'infrastructure' ? <Network size={18}/> : view === 'fleet' || inFleetTerminal ? <Layers3 size={18}/> : server ? <Server size={18} className={sshStatus(project) === 'connected' ? 'ssh-connected' : undefined}/> : <MessageSquare size={18}/>}
+          <span>{inDashboard ? 'Dashboard' : inScripts ? 'Scripts' : inFleetTerminal ? fleetTerminals[0]?.name || 'Fleet terminals' : view === 'fleet' ? 'Fleet Scripts' : view === 'infrastructure' ? 'Infrastructure Map' : server?.title || 'General chat'}</span>
           {inServer && <small className={sshStatus(project) === 'connected' ? 'connected' : ''}>{!configured ? 'SSH setup required' : { connected: 'SSH connected', connecting: 'SSH connecting', disconnected: 'SSH disconnected' }[sshStatus(project)]}</small>}
         </div>
         {inFleetTerminal && <nav><button className="tab" onClick={() => setView(fleetReturnView.current)}>Back</button></nav>}
@@ -613,6 +623,12 @@ function App() {
       </div>}
       {error && <div className="notice" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={15}/></button></div>}
       {dashboardOpened && <Dashboard key={dashboardRevision} {...dashboard} visible={inDashboard}/>}
+      {view === 'infrastructure' && <InfrastructureMap key={connectedAccount?.owner || 'disconnected'} request={request} companyName={connectedAccount?.companyName || companyName} signedIn={signedIn}
+        onOpenServerChat={id => {
+          if (connectedAccount?.owner && connectedAccount.owner !== owner) {
+            openBackup(connectedAccount.owner, id, false, true);
+          } else { select(id); openTab('chat', id); }
+        }}/>}
       {view === 'chat' && <Chat key={chatId || project || 'general'} thread={thread} server={server} busy={busy[chatId]}
         delta={deltas[chatId]} send={(message, model, replay) => send(message, model, thread, replay)} chooseModel={chooseModel} modelSettings={modelSettings}/>}
       {view === 'scripts' && script && <ScriptView key={script.id} script={script} sourceLimit={scriptSourceLimit}

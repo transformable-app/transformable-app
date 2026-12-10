@@ -1,0 +1,167 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { RotateCw, Search, ZoomIn, ZoomOut, LocateFixed, Server, Box, Layers3, Archive, Flame, Globe, X, ArrowRight, MessageSquare } from 'lucide-react';
+import { nodeRadius, stepLayout } from './infrastructurePhysics.js';
+import { connectInfrastructure } from './infrastructureGraph.js';
+
+const colors = { account: '#ff771f', server: '#63b3ed', app: '#77bd8b', site: '#63c6be', container: '#c4a7e7', image: '#e5bd62' };
+const icons = { account: Flame, server: Server, app: Box, site: Globe, container: Box, image: Archive };
+const title = value => value.replaceAll('_', ' ').replace(/\b\w/g, c => c.toUpperCase());
+const displayValue = value => value == null || value === '' ? 'Not reported' : typeof value === 'object' ? JSON.stringify(value) : String(value).replaceAll('_', ' ');
+
+export function InfrastructureMap({ request, companyName, signedIn, onOpenServerChat }) {
+  const canvasRef = useRef(null), nodeElements = useRef(new Map());
+  const layout = useRef({ scale: 1, x: 0, y: 0, nodes: [], alpha: 1, centered: false });
+  const gesture = useRef(null), hover = useRef(null), suppressClick = useRef(false);
+  const [graph, setGraph] = useState(null), [error, setError] = useState(''), [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState(''), [selected, setSelected] = useState(null);
+  const loadVersion = useRef(0);
+  async function load() {
+    const version = ++loadVersion.current;
+    setLoading(true); setError('');
+    try { const result = await request('topology'); if (version === loadVersion.current) setGraph(connectInfrastructure(result)); }
+    catch (e) { if (version === loadVersion.current) setError(e.message); }
+    finally { if (version === loadVersion.current) setLoading(false); }
+  }
+  useEffect(() => {
+    if (signedIn) load(); else setGraph(null);
+    return () => { loadVersion.current++; };
+  }, [signedIn]);
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return (graph?.nodes || []).filter(n => !q || [n.label, n.type, ...Object.values(n.attributes || {})].some(v => String(v ?? '').toLowerCase().includes(q)));
+  }, [graph, query]);
+  const byId = useMemo(() => new Map((graph?.nodes || []).map(n => [n.id, n])), [graph]);
+  const relationships = useMemo(() => (graph?.edges || []).filter(e => e.source === selected || e.target === selected)
+    .map(e => ({ edge: e, node: byId.get(e.source === selected ? e.target : e.source) })).filter(item => item.node), [graph, selected, byId]);
+  const selectedNode = byId.get(selected);
+  const SelectedIcon = icons[selectedNode?.type] || Layers3;
+  const coverage = graph?.coverage;
+  const serverCoverage = coverage?.servers?.find(item => String(item.server_id) === String(selectedNode?.server_id));
+  useEffect(() => {
+    const previous = new Map(layout.current.nodes.map(n => [n.id, n]));
+    layout.current.nodes = visible.map((n, i) => {
+      const old = previous.get(n.id), angle = i * 2.399, radius = 30 + Math.sqrt(i + 1) * 22;
+      return { ...n, x: old?.x ?? Math.cos(angle) * radius, y: old?.y ?? Math.sin(angle) * radius, vx: 0, vy: 0 };
+    });
+    layout.current.alpha = 1;
+    hover.current = null;
+  }, [visible]);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d'), p = layout.current;
+    let frame, last = 0;
+    const draw = now => {
+      frame = requestAnimationFrame(draw);
+      if (now - last < 1000 / 60) return;
+      last = now;
+      const { width, height } = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+      if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) { canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr); }
+      if (!p.centered && width && height) { p.x = width / 2; p.y = height / 2; p.centered = true; }
+      const nodes = p.nodes, positions = new Map(nodes.map(n => [n.id, n]));
+      const edges = (graph?.edges || []).filter(e => positions.has(e.source) && positions.has(e.target));
+      if (p.alpha > .002 || gesture.current?.node) {
+        stepLayout(nodes, edges.map(e => [positions.get(e.source), positions.get(e.target)]), gesture.current?.node?.id, p.alpha);
+        p.alpha *= .992;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, width, height);
+      const active = hover.current;
+      const related = new Set(active ? [active] : []);
+      for (const e of edges) if (e.source === active || e.target === active) { related.add(e.source); related.add(e.target); }
+      ctx.save(); ctx.translate(p.x, p.y); ctx.scale(p.scale, p.scale);
+      // Draw highlighted edges last so orange relationships remain visible.
+      for (const highlighted of [false, true]) for (const e of edges) {
+        const hit = e.source === active || e.target === active;
+        if (hit !== highlighted) continue;
+        const a = positions.get(e.source), b = positions.get(e.target);
+        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+        ctx.strokeStyle = hit ? '#ff771f' : active ? 'rgba(145,137,127,.12)' : 'rgba(145,137,127,.36)';
+        ctx.lineWidth = (hit ? 2.5 : 1) / p.scale; ctx.stroke();
+      }
+      ctx.restore();
+      for (const n of nodes) {
+        const element = nodeElements.current.get(n.id);
+        if (!element) continue;
+        element.style.transform = `translate(${p.x + n.x * p.scale}px, ${p.y + n.y * p.scale}px) translate(-50%, -50%) scale(${p.scale})`;
+        element.style.opacity = active && !related.has(n.id) ? '.3' : '1';
+        element.classList.toggle('related', Boolean(active && related.has(n.id)));
+      }
+    };
+    frame = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(frame);
+  }, [graph]);
+  function point(event) {
+    const rect = canvasRef.current.getBoundingClientRect(), p = layout.current;
+    return { x: (event.clientX - rect.left - p.x) / p.scale, y: (event.clientY - rect.top - p.y) / p.scale };
+  }
+  function hit(event) { const pos = point(event); return [...layout.current.nodes].reverse().find(n => Math.hypot(n.x - pos.x, n.y - pos.y) <= nodeRadius(n) + 4); }
+  function zoom(factor) { layout.current.scale = Math.min(3, Math.max(.2, layout.current.scale * factor)); }
+  function center() { const p = layout.current, canvas = canvasRef.current; p.scale = 1; p.x = canvas.clientWidth / 2; p.y = canvas.clientHeight / 2; }
+  function pointerDown(event) {
+    if (event.button !== 0) return;
+    const node = hit(event), pos = point(event);
+    gesture.current = { node, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, offsetX: node ? node.x - pos.x : 0, offsetY: node ? node.y - pos.y : 0, moved: false };
+    suppressClick.current = false;
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+  function pointerMove(event) {
+    const g = gesture.current, p = layout.current;
+    if (g && g.pointerId === event.pointerId) {
+      if (Math.hypot(event.clientX - g.startX, event.clientY - g.startY) > 4) g.moved = true;
+      if (g.moved) {
+        if (g.node) { const pos = point(event); g.node.x = pos.x + g.offsetX; g.node.y = pos.y + g.offsetY; g.node.vx = g.node.vy = 0; p.alpha = 1; }
+        else { p.x += event.clientX - g.x; p.y += event.clientY - g.y; }
+      }
+      g.x = event.clientX; g.y = event.clientY;
+      event.currentTarget.style.cursor = 'grabbing';
+    } else {
+      const node = hit(event); hover.current = node?.id || null;
+      event.currentTarget.style.cursor = node ? 'pointer' : 'grab';
+    }
+  }
+  function pointerUp(event) {
+    const g = gesture.current;
+    if (!g || g.pointerId !== event.pointerId) return;
+    suppressClick.current = g.moved;
+    gesture.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    event.currentTarget.style.cursor = hit(event) ? 'pointer' : 'grab';
+  }
+  function openNodeChat(node) { if (node?.server_id != null) onOpenServerChat(String(node.server_id)); }
+  return <section className="infra-map">
+    <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources{coverage?.status ? ` · ${coverage.status} coverage` : ''}</p></div>
+      <label className="infra-search"><Search size={15}/><input aria-label="Search infrastructure" placeholder="Search resources…" value={query} onChange={e => setQuery(e.target.value)}/></label>
+      <button className="nav" onClick={load} disabled={loading || !signedIn}><RotateCw size={15}/>{loading ? 'Loading' : 'Refresh'}</button>
+      <button className="icon" title="Zoom out" onClick={() => zoom(.8)}><ZoomOut size={16}/></button><button className="icon" title="Zoom in" onClick={() => zoom(1.25)}><ZoomIn size={16}/></button><button className="icon" title="Center map" onClick={center}><LocateFixed size={16}/></button>
+    </div>
+    {error && <div className="infra-error" role="alert">{error}</div>}
+    <div className="infra-workspace"><div className="infra-stage">
+      <canvas ref={canvasRef} aria-label="Infrastructure graph. Drag nodes to arrange, drag background to pan, double-click a server resource to open chat."
+        onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp} onLostPointerCapture={() => { gesture.current = null; }}
+        onPointerLeave={() => { if (!gesture.current) hover.current = null; }}
+        onClick={e => { if (!suppressClick.current) setSelected(hit(e)?.id || null); }}
+        onDoubleClick={e => { if (!suppressClick.current) openNodeChat(hit(e)); }}
+        onWheel={e => { zoom(e.deltaY < 0 ? 1.08 : .92); }}/>
+      <div className="infra-nodes">{visible.map(n => { const Icon = icons[n.type] || Layers3; return <button key={n.id}
+        ref={element => { if (element) nodeElements.current.set(n.id, element); else nodeElements.current.delete(n.id); }}
+        className={'infra-node' + (selected === n.id ? ' selected' : '')} style={{ '--node-color': colors[n.type] || '#aaa', width: nodeRadius(n) * 2, height: nodeRadius(n) * 2 }}
+        aria-label={`${n.type}: ${n.label}`} aria-pressed={selected === n.id}
+        onFocus={() => { hover.current = n.id; }} onBlur={() => { hover.current = null; }}
+        onKeyDown={e => { if (e.key === 'Enter' && e.shiftKey) { e.preventDefault(); openNodeChat(n); } }}
+        onClick={() => setSelected(n.id)}><Icon size={n.type === 'account' || n.type === 'server' ? 21 : 17}/><span>{n.label || n.type}</span></button>; })}</div>
+      {!visible.length && <div className="infra-stage-empty">{!signedIn ? 'Connect transformable.app to map your account servers.' : loading ? 'Loading infrastructure…' : query ? 'No resources match your search.' : 'No infrastructure available.'}</div>}
+      <div className="infra-legend">{Object.entries(colors).map(([type, color]) => { const Icon = icons[type]; return <span key={type}><Icon size={13} style={{ color }}/>{title(type)}</span>; })}</div>
+      <div className="infra-hint">Drag to arrange · Double-click to chat</div>
+    </div>
+    {selectedNode && <aside className="infra-detail" aria-label={`${selectedNode.label} details`} onKeyDown={e => { if (e.key === 'Escape') setSelected(null); }}>
+      <div className="infra-detail-header"><span>Resource details</span><button className="icon" aria-label="Close resource details" onClick={() => setSelected(null)}><X size={17}/></button></div>
+      <div className="infra-detail-body"><div className="infra-resource-icon" style={{ '--node-color': colors[selectedNode.type] }}><SelectedIcon size={25}/></div><small>{title(selectedNode.type)}</small><h2>{selectedNode.label}</h2>
+        {selectedNode.server_id != null && <button className="nav infra-chat-action" onClick={() => openNodeChat(selectedNode)}><MessageSquare size={16}/>Open server chat<ArrowRight size={15}/></button>}
+        <section><h3>Properties</h3><dl>{Object.entries(selectedNode.attributes || {}).map(([key, value]) => <div key={key}><dt>{title(key)}</dt><dd>{displayValue(value)}</dd></div>)}{!Object.keys(selectedNode.attributes || {}).length && <p className="infra-muted">No additional properties reported.</p>}</dl></section>
+        {serverCoverage && <section><h3>Inventory coverage</h3><dl>{['status', 'freshness', 'checked_at', 'inventory_status', 'container_count'].map(key => <div key={key}><dt>{title(key)}</dt><dd>{key === 'checked_at' && serverCoverage[key] ? new Date(serverCoverage[key]).toLocaleString() : displayValue(serverCoverage[key])}</dd></div>)}</dl></section>}
+        <section><h3>Relationships <span>{relationships.length}</span></h3><div className="infra-relations">{relationships.map(({ edge, node }) => { const Icon = icons[node.type] || Layers3; return <button key={edge.id} onClick={() => setSelected(node.id)}><Icon size={17} style={{ color: colors[node.type] }}/><span><strong>{node.label}</strong><small>{title(edge.type)}</small></span><ArrowRight size={14}/></button>; })}{!relationships.length && <p className="infra-muted">No relationships reported.</p>}</div></section>
+      </div>
+    </aside>}
+    </div>
+  </section>;
+}

@@ -211,6 +211,14 @@ async function api(endpoint, payload, bearer, origin) {
   if (!response.ok) throw Object.assign(new Error('Transformable API returned ' + response.status), { status: response.status });
   return response.json();
 }
+async function apiGet(endpoint, bearer, origin) {
+  const response = await fetch(origin + endpoint, {
+    method: 'GET', redirect: 'error', signal: AbortSignal.timeout(30000),
+    headers: { Accept: 'application/json', Authorization: 'Bearer ' + bearer }
+  });
+  if (!response.ok) throw Object.assign(new Error('Transformable API returned ' + response.status), { status: response.status });
+  return response.json();
+}
 function secureStorageAvailable() {
   return safeStorage.isEncryptionAvailable() &&
     (process.platform !== 'linux' || !['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend()));
@@ -978,6 +986,14 @@ async function managedPayload(payload) {
     return { ...payload, env };
 }
 const actions = {
+  topology: async () => {
+    if (!token || !signedInOwner) throw new Error('Connect transformable.app to load the infrastructure map.');
+    const bearer = token, accountOwner = signedInOwner, origin = state.apiOrigin ?? defaultOrigin;
+    const result = await apiGet('/api/servers/topology', bearer, origin);
+    if (bearer !== token || accountOwner !== signedInOwner) throw new Error('Account changed. Reload the infrastructure map.');
+    if (result?.schema_version !== 1 || !Array.isArray(result.nodes) || !Array.isArray(result.edges)) throw new Error('Invalid infrastructure map response.');
+    return result;
+  },
   managedInspect: payload => managedSSH.inspect(payload.ref),
   managedList: payload => managedSSH.list(payload),
   managedRefresh: payload => managedSSH.refresh(payload),
