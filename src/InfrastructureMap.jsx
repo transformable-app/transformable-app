@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { RotateCw, RotateCcw, Search, ZoomIn, ZoomOut, LocateFixed, Server, Box, Layers3, Archive, Flame, Globe, X, ArrowRight, MessageSquare } from 'lucide-react';
-import { nodeRadius, stepLayout } from './infrastructurePhysics.js';
+import { RotateCw, RotateCcw, Search, ZoomIn, ZoomOut, LocateFixed, Server, Box, Layers3, Archive, Flame, X, ArrowRight, MessageSquare } from 'lucide-react';
+import { hierarchyTargets, nodeRadius, stepLayout } from './infrastructurePhysics.js';
 import { connectInfrastructure } from './infrastructureGraph.js';
-import { arrangeNodes, filterVisibleNodes, fitViewport, layoutStorageKey, readMapLayout, writeMapLayout, clearMapLayout } from './infrastructureLayout.js';
+import { arrangeNodes, DEFAULT_HIDDEN_TYPES, filterVisibleNodes, fitViewport, focusViewport, layoutStorageKey, MIN_MAP_SCALE, moveLayoutNode, readMapLayout, writeMapLayout, clearMapLayout } from './infrastructureLayout.js';
 
-const colors = { account: '#ff771f', server: '#63b3ed', app: '#77bd8b', site: '#63c6be', container: '#c4a7e7', image: '#e5bd62' };
-const icons = { account: Flame, server: Server, app: Box, site: Globe, container: Box, image: Archive };
+const colors = { account: '#ff771f', server: '#63b3ed', app: '#77bd8b', container: '#c4a7e7', image: '#e5bd62' };
+const icons = { account: Flame, server: Server, app: Box, container: Box, image: Archive };
 const title = value => value.replaceAll('_', ' ').replace(/\b\w/g, c => c.toUpperCase());
 const displayValue = value => value == null || value === '' ? 'Not reported' : typeof value === 'object' ? JSON.stringify(value) : String(value).replaceAll('_', ' ');
 
@@ -17,7 +17,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
   const layout = useRef({ scale: 1, x: 0, y: 0, nodes: [], alpha: 1, centered: false });
   const gesture = useRef(null), hover = useRef(null), suppressClick = useRef(false);
   const [graph, setGraph] = useState(null), [error, setError] = useState(''), [loading, setLoading] = useState(false);
-  const [query, setQuery] = useState(''), [selected, setSelected] = useState(null), [hiddenTypes, setHiddenTypes] = useState(() => new Set());
+  const [query, setQuery] = useState(''), [selected, setSelected] = useState(null), [hiddenTypes, setHiddenTypes] = useState(() => new Set(DEFAULT_HIDDEN_TYPES));
   const loadVersion = useRef(0);
   function persistLayout() {
     const p = layout.current, canvas = canvasRef.current;
@@ -48,11 +48,15 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
     if (signedIn) load(); else setGraph(null);
     return () => { loadVersion.current++; };
   }, [signedIn]);
-  const visible = useMemo(() => filterVisibleNodes(graph?.nodes || [], query, hiddenTypes), [graph, query, hiddenTypes]);
-  const byId = useMemo(() => new Map((graph?.nodes || []).map(n => [n.id, n])), [graph]);
+  const mapNodes = useMemo(() => graph?.nodes || [], [graph]);
+  const hierarchy = useMemo(() => hierarchyTargets(mapNodes), [mapNodes]);
+  const visible = useMemo(() => filterVisibleNodes(mapNodes, query, hiddenTypes), [mapNodes, query, hiddenTypes]);
+  const byId = useMemo(() => new Map(mapNodes.map(n => [n.id, n])), [mapNodes]);
   const relationships = useMemo(() => (graph?.edges || []).filter(e => e.source === selected || e.target === selected)
     .map(e => ({ edge: e, node: byId.get(e.source === selected ? e.target : e.source) })).filter(item => item.node), [graph, selected, byId]);
   const selectedNode = byId.get(selected);
+  const selectedId = useRef(null);
+  selectedId.current = selected;
   const SelectedIcon = icons[selectedNode?.type] || Layers3;
   const coverage = graph?.coverage;
   const serverCoverage = coverage?.servers?.find(item => String(item.server_id) === String(selectedNode?.server_id));
@@ -60,11 +64,11 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
   visibleIds.current = new Set(visible.map(n => n.id));
   useEffect(() => {
     const p = layout.current;
-    p.nodes = arrangeNodes(graph?.nodes || [], p.nodes, savedLayout.current.positions);
+    p.nodes = arrangeNodes(mapNodes, p.nodes, savedLayout.current.positions);
     if (p.nodes.some(n => !n.fixed)) p.alpha = 1;
     else p.alpha = 0;
     hover.current = null;
-  }, [graph]);
+  }, [mapNodes]);
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -75,7 +79,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
       if (!rect?.width || !rect?.height) return;
       if (previousSize && (rect.width !== previousSize.width || rect.height !== previousSize.height)) {
         const visibleNodes = p.nodes.filter(node => visibleIds.current.has(node.id));
-        Object.assign(p, fitViewport(visibleNodes.length ? visibleNodes : p.nodes, rect.width, rect.height));
+        Object.assign(p, focusViewport(visibleNodes.length ? visibleNodes : p.nodes, selectedId.current, rect.width, rect.height));
         scheduleSave();
       }
       previousSize = { width: rect.width, height: rect.height };
@@ -88,12 +92,17 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
       const { width, height } = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
       p.width = canvas.clientWidth; p.height = canvas.clientHeight;
       if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) { canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr); }
-      if (!p.centered && width && height) { const view = savedLayout.current.viewport; p.x = width / 2 + (view?.x || 0); p.y = height / 2 + (view?.y || 0); p.scale = view?.scale || 1; p.centered = true; }
+      if (!p.centered && width && height && p.nodes.length) {
+        const view = savedLayout.current.viewport;
+        Object.assign(p, view ? { x: width / 2 + view.x, y: height / 2 + view.y, scale: view.scale }
+          : fitViewport(p.nodes.filter(node => visibleIds.current.has(node.id)), width, height));
+        p.centered = true;
+      }
       const nodes = p.nodes, positions = new Map(nodes.map(n => [n.id, n]));
       const links = (graph?.edges || []).filter(e => positions.has(e.source) && positions.has(e.target));
       const edges = links.filter(e => visibleIds.current.has(e.source) && visibleIds.current.has(e.target));
       if (p.alpha > .002 || gesture.current?.node) {
-        stepLayout(nodes, links.map(e => [positions.get(e.source), positions.get(e.target)]), gesture.current?.node?.id, p.alpha);
+        stepLayout(nodes, links.map(e => [positions.get(e.source), positions.get(e.target)]), gesture.current?.node?.id, p.alpha, hierarchy);
         p.alpha *= .992;
         if (p.alpha <= .002 && !gesture.current?.node) {
           p.alpha = 0;
@@ -126,13 +135,25 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
     };
     frame = requestAnimationFrame(draw);
     return () => { cancelAnimationFrame(frame); resizeObserver.disconnect(); };
-  }, [graph, visible]);
+  }, [graph, visible, hierarchy]);
+  // Measure after the drawer opens so its width is excluded from the focused view.
+  useEffect(() => { if (selected) focusNode(selected); }, [selected, visible]);
+  function focusNode(id) {
+    const p = layout.current, canvas = canvasRef.current;
+    if (!canvas) return;
+    Object.assign(p, focusViewport(p.nodes.filter(node => visibleIds.current.has(node.id)), id, canvas.clientWidth, canvas.clientHeight));
+    scheduleSave();
+  }
+  function selectNode(node) {
+    setSelected(node?.id || null);
+    if (node) focusNode(node.id);
+  }
   function point(event) {
     const rect = canvasRef.current.getBoundingClientRect(), p = layout.current;
     return { x: (event.clientX - rect.left - p.x) / p.scale, y: (event.clientY - rect.top - p.y) / p.scale };
   }
   function hit(event) { const pos = point(event); return [...layout.current.nodes].reverse().find(n => visibleIds.current.has(n.id) && Math.hypot(n.x - pos.x, n.y - pos.y) <= nodeRadius(n) + 4); }
-  function zoom(factor) { layout.current.scale = Math.min(3, Math.max(.2, layout.current.scale * factor)); scheduleSave(); }
+  function zoom(factor) { layout.current.scale = Math.min(3, Math.max(MIN_MAP_SCALE, layout.current.scale * factor)); scheduleSave(); }
   function center() {
     const p = layout.current, canvas = canvasRef.current;
     Object.assign(p, fitViewport(p.nodes.filter(node => visibleIds.current.has(node.id)), canvas.clientWidth, canvas.clientHeight));
@@ -142,7 +163,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
     clearTimeout(saveTimer.current);
     clearMapLayout(localStorage, storageKey);
     savedLayout.current = { positions: {}, viewport: null };
-    layout.current.nodes = arrangeNodes(graph?.nodes || []);
+    layout.current.nodes = arrangeNodes(mapNodes);
     layout.current.alpha = 1;
     center();
   }
@@ -158,7 +179,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
     if (g && g.pointerId === event.pointerId) {
       if (Math.hypot(event.clientX - g.startX, event.clientY - g.startY) > 4) g.moved = true;
       if (g.moved) {
-        if (g.node) { const pos = point(event); g.node.x = pos.x + g.offsetX; g.node.y = pos.y + g.offsetY; g.node.vx = g.node.vy = 0; p.alpha = 1; }
+        if (g.node) { const pos = point(event); moveLayoutNode(p.nodes, g.node, pos.x + g.offsetX, pos.y + g.offsetY); p.alpha = 1; }
         else { p.x += event.clientX - g.x; p.y += event.clientY - g.y; }
       }
       g.x = event.clientX; g.y = event.clientY;
@@ -191,10 +212,10 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
   }
   function selectRelationship(node) {
     setHiddenTypes(current => { const next = new Set(current); next.delete(node.type); return next; });
-    setSelected(node.id);
+    selectNode(node);
   }
   return <section className="infra-map">
-    <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources · {graph?.nodes.filter(n => n.type === 'site').length || 0} sites{coverage?.status ? ` · ${coverage.status} coverage` : ''}</p></div>
+    <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources · {mapNodes.filter(n => n.type === 'app').length || 0} apps{coverage?.status ? ` · ${coverage.status} coverage` : ''}</p></div>
       <label className="infra-search"><Search size={15}/><input aria-label="Search infrastructure" placeholder="Search resources…" value={query} onChange={e => setQuery(e.target.value)}/></label>
       <button className="nav" onClick={load} disabled={loading || !signedIn}><RotateCw size={15}/>{loading ? 'Loading' : 'Refresh'}</button>
       <button className="nav" onClick={resetLayout} disabled={!graph}><RotateCcw size={15}/>Reset layout</button>
@@ -207,7 +228,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
       <canvas ref={canvasRef} aria-label="Infrastructure graph. Drag nodes to arrange, drag background to pan, double-click a server resource to open chat."
         onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp} onLostPointerCapture={() => { const g = gesture.current; if (g?.moved) { if (g.node) g.node.fixed = true; scheduleSave(); } gesture.current = null; }}
         onPointerLeave={() => { if (!gesture.current) hover.current = null; }}
-        onClick={e => { if (!suppressClick.current) setSelected(hit(e)?.id || null); }}
+        onClick={e => { if (!suppressClick.current) selectNode(hit(e)); }}
         onDoubleClick={e => { if (!suppressClick.current) openNodeChat(hit(e)); }}
         onWheel={e => { zoom(e.deltaY < 0 ? 1.08 : .92); }}/>
       <div className="infra-nodes">{visible.map(n => { const Icon = icons[n.type] || Layers3; return <button key={n.id}
@@ -216,7 +237,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
         aria-label={`${n.type}: ${n.label}`} aria-pressed={selected === n.id}
         onFocus={() => { hover.current = n.id; }} onBlur={() => { hover.current = null; }}
         onKeyDown={e => { if (e.key === 'Enter' && e.shiftKey) { e.preventDefault(); openNodeChat(n); } }}
-        onClick={() => setSelected(n.id)}><Icon size={n.type === 'account' || n.type === 'server' ? 21 : 17}/><span>{n.label || n.type}</span></button>; })}</div>
+        onClick={() => selectNode(n)}><Icon size={n.type === 'account' || n.type === 'server' ? 21 : 17}/><span>{n.label || n.type}</span></button>; })}</div>
       {!visible.length && <div className="infra-stage-empty">{!signedIn ? 'Connect transformable.app to map your account servers.' : loading ? 'Loading infrastructure…' : graph?.nodes.length ? 'No resources match the active filters. Re-enable a type below or change your search.' : 'No infrastructure available.'}</div>}
       <div className="infra-legend" role="group" aria-label="Toggle resource types">{Object.entries(colors).map(([type, color]) => { const Icon = icons[type], hidden = hiddenTypes.has(type); return <button key={type} type="button" className={'infra-legend-item' + (hidden ? ' is-hidden' : '')} aria-pressed={!hidden} onClick={() => toggleType(type)}><Icon size={13} style={{ color }}/>{title(type)}</button>; })}</div>
       <div className="infra-hint">Drag to arrange · Double-click to chat</div>
