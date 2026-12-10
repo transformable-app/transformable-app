@@ -25,7 +25,7 @@ export function stepLayout(nodes, links, draggedId, alpha = 1) {
     b.vx -= dx / distance * force; b.vy -= dy / distance * force;
   }
   for (const node of nodes) {
-    if (node.id === draggedId) { node.vx = 0; node.vy = 0; continue; }
+    if (node.fixed || node.id === draggedId) { node.vx = 0; node.vy = 0; continue; }
     node.vx *= .78; node.vy *= .78;
     node.x += node.vx; node.y += node.vy;
   }

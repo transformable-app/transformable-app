@@ -1,20 +1,42 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { RotateCw, Search, ZoomIn, ZoomOut, LocateFixed, Server, Box, Layers3, Archive, Flame, Globe, X, ArrowRight, MessageSquare } from 'lucide-react';
+import { RotateCw, RotateCcw, Search, ZoomIn, ZoomOut, LocateFixed, Server, Box, Layers3, Archive, Flame, Globe, X, ArrowRight, MessageSquare } from 'lucide-react';
 import { nodeRadius, stepLayout } from './infrastructurePhysics.js';
 import { connectInfrastructure } from './infrastructureGraph.js';
+import { arrangeNodes, layoutStorageKey, readMapLayout, writeMapLayout, clearMapLayout } from './infrastructureLayout.js';
 
 const colors = { account: '#ff771f', server: '#63b3ed', app: '#77bd8b', site: '#63c6be', container: '#c4a7e7', image: '#e5bd62' };
 const icons = { account: Flame, server: Server, app: Box, site: Globe, container: Box, image: Archive };
 const title = value => value.replaceAll('_', ' ').replace(/\b\w/g, c => c.toUpperCase());
 const displayValue = value => value == null || value === '' ? 'Not reported' : typeof value === 'object' ? JSON.stringify(value) : String(value).replaceAll('_', ' ');
 
-export function InfrastructureMap({ request, companyName, signedIn, onOpenServerChat }) {
+export function InfrastructureMap({ request, companyName, signedIn, accountKey, onOpenServerChat }) {
+  const storageKey = layoutStorageKey(accountKey);
+  const [storedLayout] = useState(() => readMapLayout(localStorage, storageKey));
+  const savedLayout = useRef(storedLayout), saveTimer = useRef(null);
   const canvasRef = useRef(null), nodeElements = useRef(new Map());
   const layout = useRef({ scale: 1, x: 0, y: 0, nodes: [], alpha: 1, centered: false });
   const gesture = useRef(null), hover = useRef(null), suppressClick = useRef(false);
   const [graph, setGraph] = useState(null), [error, setError] = useState(''), [loading, setLoading] = useState(false);
   const [query, setQuery] = useState(''), [selected, setSelected] = useState(null);
   const loadVersion = useRef(0);
+  function persistLayout() {
+    const p = layout.current, canvas = canvasRef.current;
+    const width = canvas?.clientWidth || p.width, height = canvas?.clientHeight || p.height;
+    if (!p.centered || !p.nodes.length || !width || !height) return;
+    savedLayout.current = {
+      positions: Object.fromEntries(p.nodes.map(n => [n.id, { x: n.x, y: n.y }])),
+      viewport: { x: p.x - width / 2, y: p.y - height / 2, scale: p.scale }
+    };
+    writeMapLayout(localStorage, storageKey, savedLayout.current);
+  }
+  function scheduleSave() {
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(persistLayout, 250);
+  }
+  useEffect(() => {
+    window.addEventListener('pagehide', persistLayout);
+    return () => { window.removeEventListener('pagehide', persistLayout); clearTimeout(saveTimer.current); persistLayout(); };
+  }, [storageKey]);
   async function load() {
     const version = ++loadVersion.current;
     setLoading(true); setError('');
@@ -37,15 +59,15 @@ export function InfrastructureMap({ request, companyName, signedIn, onOpenServer
   const SelectedIcon = icons[selectedNode?.type] || Layers3;
   const coverage = graph?.coverage;
   const serverCoverage = coverage?.servers?.find(item => String(item.server_id) === String(selectedNode?.server_id));
+  const visibleIds = useRef(new Set());
+  visibleIds.current = new Set(visible.map(n => n.id));
   useEffect(() => {
-    const previous = new Map(layout.current.nodes.map(n => [n.id, n]));
-    layout.current.nodes = visible.map((n, i) => {
-      const old = previous.get(n.id), angle = i * 2.399, radius = 30 + Math.sqrt(i + 1) * 22;
-      return { ...n, x: old?.x ?? Math.cos(angle) * radius, y: old?.y ?? Math.sin(angle) * radius, vx: 0, vy: 0 };
-    });
-    layout.current.alpha = 1;
+    const p = layout.current;
+    p.nodes = arrangeNodes(graph?.nodes || [], p.nodes, savedLayout.current.positions);
+    if (p.nodes.some(n => !n.fixed)) p.alpha = 1;
+    else p.alpha = 0;
     hover.current = null;
-  }, [visible]);
+  }, [graph]);
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -56,13 +78,20 @@ export function InfrastructureMap({ request, companyName, signedIn, onOpenServer
       if (now - last < 1000 / 60) return;
       last = now;
       const { width, height } = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+      p.width = canvas.clientWidth; p.height = canvas.clientHeight;
       if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) { canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr); }
-      if (!p.centered && width && height) { p.x = width / 2; p.y = height / 2; p.centered = true; }
+      if (!p.centered && width && height) { const view = savedLayout.current.viewport; p.x = width / 2 + (view?.x || 0); p.y = height / 2 + (view?.y || 0); p.scale = view?.scale || 1; p.centered = true; }
       const nodes = p.nodes, positions = new Map(nodes.map(n => [n.id, n]));
-      const edges = (graph?.edges || []).filter(e => positions.has(e.source) && positions.has(e.target));
+      const links = (graph?.edges || []).filter(e => positions.has(e.source) && positions.has(e.target));
+      const edges = links.filter(e => visibleIds.current.has(e.source) && visibleIds.current.has(e.target));
       if (p.alpha > .002 || gesture.current?.node) {
-        stepLayout(nodes, edges.map(e => [positions.get(e.source), positions.get(e.target)]), gesture.current?.node?.id, p.alpha);
+        stepLayout(nodes, links.map(e => [positions.get(e.source), positions.get(e.target)]), gesture.current?.node?.id, p.alpha);
         p.alpha *= .992;
+        if (p.alpha <= .002 && !gesture.current?.node) {
+          p.alpha = 0;
+          for (const node of nodes) { node.fixed = true; node.vx = node.vy = 0; }
+          scheduleSave();
+        }
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, width, height);
       const active = hover.current;
@@ -94,9 +123,17 @@ export function InfrastructureMap({ request, companyName, signedIn, onOpenServer
     const rect = canvasRef.current.getBoundingClientRect(), p = layout.current;
     return { x: (event.clientX - rect.left - p.x) / p.scale, y: (event.clientY - rect.top - p.y) / p.scale };
   }
-  function hit(event) { const pos = point(event); return [...layout.current.nodes].reverse().find(n => Math.hypot(n.x - pos.x, n.y - pos.y) <= nodeRadius(n) + 4); }
-  function zoom(factor) { layout.current.scale = Math.min(3, Math.max(.2, layout.current.scale * factor)); }
-  function center() { const p = layout.current, canvas = canvasRef.current; p.scale = 1; p.x = canvas.clientWidth / 2; p.y = canvas.clientHeight / 2; }
+  function hit(event) { const pos = point(event); return [...layout.current.nodes].reverse().find(n => visibleIds.current.has(n.id) && Math.hypot(n.x - pos.x, n.y - pos.y) <= nodeRadius(n) + 4); }
+  function zoom(factor) { layout.current.scale = Math.min(3, Math.max(.2, layout.current.scale * factor)); scheduleSave(); }
+  function center() { const p = layout.current, canvas = canvasRef.current; p.scale = 1; p.x = canvas.clientWidth / 2; p.y = canvas.clientHeight / 2; scheduleSave(); }
+  function resetLayout() {
+    clearTimeout(saveTimer.current);
+    clearMapLayout(localStorage, storageKey);
+    savedLayout.current = { positions: {}, viewport: null };
+    layout.current.nodes = arrangeNodes(graph?.nodes || []);
+    layout.current.alpha = 1;
+    center();
+  }
   function pointerDown(event) {
     if (event.button !== 0) return;
     const node = hit(event), pos = point(event);
@@ -123,7 +160,9 @@ export function InfrastructureMap({ request, companyName, signedIn, onOpenServer
     const g = gesture.current;
     if (!g || g.pointerId !== event.pointerId) return;
     suppressClick.current = g.moved;
+    if (g.node && g.moved) g.node.fixed = true;
     gesture.current = null;
+    if (g.moved) scheduleSave();
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
     event.currentTarget.style.cursor = hit(event) ? 'pointer' : 'grab';
   }
@@ -132,6 +171,7 @@ export function InfrastructureMap({ request, companyName, signedIn, onOpenServer
     <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources · {graph?.nodes.filter(n => n.type === 'site').length || 0} sites{coverage?.status ? ` · ${coverage.status} coverage` : ''}</p></div>
       <label className="infra-search"><Search size={15}/><input aria-label="Search infrastructure" placeholder="Search resources…" value={query} onChange={e => setQuery(e.target.value)}/></label>
       <button className="nav" onClick={load} disabled={loading || !signedIn}><RotateCw size={15}/>{loading ? 'Loading' : 'Refresh'}</button>
+      <button className="nav" onClick={resetLayout} disabled={!graph}><RotateCcw size={15}/>Reset layout</button>
       <button className="icon" title="Zoom out" onClick={() => zoom(.8)}><ZoomOut size={16}/></button><button className="icon" title="Zoom in" onClick={() => zoom(1.25)}><ZoomIn size={16}/></button><button className="icon" title="Center map" onClick={center}><LocateFixed size={16}/></button>
     </div>
     {error && <div className="infra-error" role="alert">{error}</div>}
@@ -139,7 +179,7 @@ export function InfrastructureMap({ request, companyName, signedIn, onOpenServer
     {graph?.site_inventory?.status === 'partial' && <div className="infra-error" role="status">Site inventory is incomplete. Some sites may be missing.</div>}
     <div className="infra-workspace"><div className="infra-stage">
       <canvas ref={canvasRef} aria-label="Infrastructure graph. Drag nodes to arrange, drag background to pan, double-click a server resource to open chat."
-        onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp} onLostPointerCapture={() => { gesture.current = null; }}
+        onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp} onLostPointerCapture={() => { const g = gesture.current; if (g?.moved) { if (g.node) g.node.fixed = true; scheduleSave(); } gesture.current = null; }}
         onPointerLeave={() => { if (!gesture.current) hover.current = null; }}
         onClick={e => { if (!suppressClick.current) setSelected(hit(e)?.id || null); }}
         onDoubleClick={e => { if (!suppressClick.current) openNodeChat(hit(e)); }}
