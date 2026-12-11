@@ -224,7 +224,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
     selectNode(node);
   }
   return <section className="infra-map">
-    <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources · {mapNodes.filter(n => n.type === 'app').length || 0} apps{coverage?.status ? ` · ${coverage.status} coverage` : ''}</p></div>
+      <div className="infra-toolbar"><div><h1>Infrastructure map</h1><p>{companyName || 'Connected account'} · {graph?.nodes.length || 0} resources · {mapNodes.filter(n => n.type === 'app').length || 0} apps</p></div>
       <label className="infra-search"><Search size={15}/><input aria-label="Search infrastructure" placeholder="Search resources…" value={query} onChange={e => setQuery(e.target.value)}/></label>
       <button className="nav" onClick={load} disabled={loading || !signedIn}><RotateCw size={15}/>{loading ? 'Loading' : 'Refresh'}</button>
       <button className={'nav infra-3d-toggle'+(is3d?' active':'')} aria-pressed={is3d} onClick={()=>{if(!is3d){saved2d.current={x:layout.current.x,y:layout.current.y,scale:layout.current.scale};camera.current=readCamera3d(localStorage,cameraKey)||defaultCamera3d();setIs3d(true);}else{writeCamera3d(localStorage,cameraKey,camera.current);if(saved2d.current)Object.assign(layout.current,saved2d.current);setIs3d(false);}}}>3D</button>
@@ -250,7 +250,7 @@ export function InfrastructureMap({ request, companyName, signedIn, accountKey, 
         onClick={() => selectNode(n)}><Icon style={serverIconStyle(n)} size={n.type === 'account' || n.type === 'server' ? 21 : 17}/><span>{n.label || n.type}</span></button>; })}</div>
       {!visible.length && <div className="infra-stage-empty">{!signedIn ? 'Connect transformable.app to map your account servers.' : loading ? 'Loading infrastructure…' : graph?.nodes.length ? 'No resources match the active filters. Re-enable a type below or change your search.' : 'No infrastructure available.'}</div>}
       <div className="infra-legend" role="group" aria-label="Toggle resource types">{Object.entries(colors).map(([type, color]) => { const Icon = icons[type], hidden = hiddenTypes.has(type); return <button key={type} type="button" className={'infra-legend-item' + (hidden ? ' is-hidden' : '')} aria-pressed={!hidden} onClick={() => toggleType(type)}><Icon size={13} style={{ color }}/>{title(type)}</button>; })}</div>
-      <div className="infra-hint">{is3d?'Drag to rotate · Shift-drag to pan · Scroll to zoom':'Drag to arrange · Double-click to chat'}</div>
+      <div className="infra-hint">{is3d?'Drag to rotate · Shift-drag to pan · Scroll to zoom':'Drag to arrange'} · Click a node for resource details · Double-click to chat</div>
     </div>
     {selectedNode && <aside className="infra-detail" aria-label={`${selectedNode.label} details`} onKeyDown={e => { if (e.key === 'Escape') setSelected(null); }}>
       <div className="infra-detail-header"><span>Resource details</span><button className="icon" aria-label="Close resource details" onClick={() => setSelected(null)}><X size={17}/></button></div>
