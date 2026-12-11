@@ -624,6 +624,7 @@ function App() {
       {error && <div className="notice" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={15}/></button></div>}
       {dashboardOpened && <Dashboard key={dashboardRevision} {...dashboard} visible={inDashboard}/>}
       {view === 'infrastructure' && <InfrastructureMap key={connectedAccount?.owner || 'disconnected'} request={request} companyName={connectedAccount?.companyName || companyName} signedIn={signedIn} accountKey={connectedAccount?.owner || ''}
+        serverStatus={id => sshStatus(String(id), connectedAccount?.owner || '')}
         onOpenServerChat={id => {
           if (connectedAccount?.owner && connectedAccount.owner !== owner) {
             openBackup(connectedAccount.owner, id, false, true);

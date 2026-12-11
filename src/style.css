@@ -378,6 +378,7 @@ pre.terminal-output{
 .managed-actions .nav { border: 1px solid var(--line); }
 .managed-app { padding: 12px 0 24px; border-bottom: 1px solid var(--line); }
 .infra-map .infra-stage { min-height: 0; }
+.infra-3d-toggle.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .infra-map .infra-legend { pointer-events: auto; max-width: calc(100% - 24px); gap: 4px; }
 .infra-legend-item { display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 .infra-legend-item:hover { background: var(--hover); border-color: var(--line); }
