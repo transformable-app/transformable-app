@@ -16,6 +16,7 @@ import { formatFileModified } from './fileDates.js';
 import { fileLocationKey, readFileLocations, rememberFileLocation } from './fileLocations.js';
 import { selectFile, selectedFileEntries, sortFileEntries } from './fileSelection.js';
 import { fileDropPlan } from './fileDrag.js';
+import { textQr } from './pairingQr.js';
 import { highlightTerminal } from './highlightTerminal.js';
 import { appThemes, getAppTheme } from './appThemes.js';
 import { TerminalThemeContext } from './TerminalThemeContext.js';
@@ -26,6 +27,8 @@ import './terminal-font.css';
 import './style.css';
 
 const bridge = window.desktop;
+const mobileBetaUrl = 'https://testflight.apple.com/join/3G6XT3kS';
+const mobileBetaQr = textQr(mobileBetaUrl);
 const request = (action, payload) => bridge
   ? bridge.request(action, payload)
   : Promise.reject(new Error('Open the Electron app to use this feature.'));
@@ -1177,6 +1180,7 @@ function SettingsDialog({ type, close, openRemote, server, profile, light, theme
   const [error, setError] = useState('');
   const [working, setSaving] = useState(false);
   const [transferring, setTransferring] = useState(false);
+  const [showMobileQr, setShowMobileQr] = useState(false);
   const saving = working || transferring;
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [instance, setInstance] = useState(apiOrigin && apiOrigin !== defaultOrigin ? 'self-hosted' : 'cloud');
@@ -1269,6 +1273,15 @@ function SettingsDialog({ type, close, openRemote, server, profile, light, theme
         <section className="settings-remote"><h3>Remote control</h3>
           <p>Pair mobile devices, approve their scripts, and allow or deny terminal access.</p>
           <button type="button" className="nav" disabled={saving} onClick={openRemote}><KeyRound size={16}/> Manage remote devices</button>
+          <button type="button" className="nav" disabled={saving} onClick={() => window.open(mobileBetaUrl, '_blank', 'noopener,noreferrer')}>Connect from iOS transformable.app mobile Beta</button>
+          <button type="button" className="nav" disabled={saving} aria-expanded={showMobileQr} aria-controls="mobile-beta-qr" onClick={() => setShowMobileQr(value => !value)}>{showMobileQr ? 'Hide QR code' : 'Show QR code'}</button>
+          {showMobileQr && <div id="mobile-beta-qr">
+            <svg className="mobile-beta-qr" viewBox={`0 0 ${mobileBetaQr.size} ${mobileBetaQr.size}`} role="img" aria-label="Scan to open the iOS mobile Beta on TestFlight" shapeRendering="crispEdges">
+              <rect width={mobileBetaQr.size} height={mobileBetaQr.size} fill="#fff"/>
+              <path d={mobileBetaQr.path} fill="#000"/>
+            </svg>
+            <p>Scan with your iPhone camera to open TestFlight.</p>
+          </div>}
         </section>
       </div>
     </div>}

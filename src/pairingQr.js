@@ -2,7 +2,11 @@ import QRCode from 'qrcode';
 
 // Keep the original v1 bundle as the payload so existing mobile validation applies.
 export function pairingQr(bundle) {
-  const { modules } = QRCode.create(JSON.stringify(bundle), { errorCorrectionLevel: 'M' });
+  return textQr(JSON.stringify(bundle));
+}
+
+export function textQr(text) {
+  const { modules } = QRCode.create(text, { errorCorrectionLevel: 'M' });
   const margin = 4;
   let path = '';
   for (let y = 0; y < modules.size; y++) {

@@ -272,6 +272,7 @@ pre.terminal-output{
 .settings-remote { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
 .settings-remote h3 { margin: 0 0 8px; font-size: 14px; }
 .settings-remote p { font-size: 12px; line-height: 1.6; }
+.mobile-beta-qr { display: block; width: 220px; max-width: 100%; height: auto; margin-top: 12px; }
 .remote-dialog { width: min(940px, 95vw); }
 .remote-dialog h2 { display: flex; align-items: center; gap: 10px; }
 .remote-dialog p { margin: 0; font-size: 13px; line-height: 1.6; }
