@@ -1964,7 +1964,7 @@ else app.whenReady().then(() => {
     guest.on('will-redirect', keepOnDashboard);
   });
   window.webContents.setWindowOpenHandler(({ url }) => {
-    if (url === appUpdate?.url || url === 'https://testflight.apple.com/join/3G6XT3kS') {
+    if (url === appUpdate?.url || url === 'https://testflight.apple.com/join/fXQMPsxP') {
       shell.openExternal(url).catch(() => dialog.showErrorBox('Could not open link', `Open ${url} in your browser.`));
     }
     return { action: 'deny' };

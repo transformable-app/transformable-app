@@ -27,7 +27,7 @@ import './terminal-font.css';
 import './style.css';
 
 const bridge = window.desktop;
-const mobileBetaUrl = 'https://testflight.apple.com/join/3G6XT3kS';
+const mobileBetaUrl = 'https://testflight.apple.com/join/fXQMPsxP';
 const mobileBetaQr = textQr(mobileBetaUrl);
 const request = (action, payload) => bridge
   ? bridge.request(action, payload)

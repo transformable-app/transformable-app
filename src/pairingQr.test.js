@@ -20,7 +20,7 @@ const bundle = { protocol: 'transformable-remote-v1', hostId: 'host-uuid', finge
   urls: ['https://192.168.1.20:47832', 'https://100.100.10.20:47832'], invitation: 'single-use-secret', expiresAt: 1795395900000 };
 
 test('mobile Beta QR decodes to the raw TestFlight URL', () => {
-  const url = 'https://testflight.apple.com/join/3G6XT3kS';
+  const url = 'https://testflight.apple.com/join/fXQMPsxP';
   assert.equal(decode(url, textQr), url);
 });
 
