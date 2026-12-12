@@ -295,9 +295,14 @@ If the model list is empty, load a model or enter its ID in **Default chat model
 ## Direct SSH provisioning and apps
 
 Open a server's **Provision & apps** tab to inspect prerequisites and review server setup.
-Use a clean Ubuntu 24.04 or 26.04 host with an existing root SSH connection.
-Open Terminal first to verify the host key and configure key or agent authentication.
-Password-only background provisioning is not available in this release.
+Use a clean Ubuntu 24.04 or 26.04 host with root or a user allowed to run setup through sudo.
+Open Terminal first to verify the host key for the same host and port.
+Under **Create server**, save an **Apps login** with the Ubuntu username and either an SSH password, an absolute private key path (with optional passphrase), or SSH agent/config authentication.
+For password login, the SSH password is also used for sudo unless a different sudo password is supplied.
+Key and agent logins can use passwordless sudo or a saved sudo password.
+Apps login settings apply to this server and account, including background status checks and reconnects. They are separate from Terminal and Files connection settings.
+Passwords are encrypted locally; saving replaces the previous Apps login and requires re-entering its passwords. Private keys remain at the selected path on this device.
+Disabling password SSH requires switching Apps to working key or agent authentication first.
 
 Setup installs Nginx, certificate renewal, Docker, and Portainer or Komodo.
 Portainer uses rootless Docker with a local `forge` service user.

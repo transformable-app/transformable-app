@@ -26,7 +26,7 @@ The supplied bootstrap did not install those container managers.
 
 | Bootstrap behavior observed | Desktop coverage | Preserved work for later |
 | --- | --- | --- |
-| Root check and Ubuntu checks | Implemented with architecture checks | Keep separate package qualification for each release and architecture. |
+| Root check and Ubuntu checks | Implemented with architecture checks; Apps supports root login or elevation through sudo using saved password/key/agent login | Keep separate package qualification for each release and architecture. |
 | Package lock waits and APT timeout configuration | Partial: package commands use a lock timeout | Add consistent lock handling to every optional installer. Never kill active package managers. |
 | Repository cleanup and signing-key repair | Not copied | Add targeted repairs after explicit diagnostics. Preserve unrelated repositories. |
 | Application user, home, Bash, and SSH directories | Implemented with a configurable application user | Add an optional application-user profile with controlled ownership. |

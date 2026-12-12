@@ -14,6 +14,7 @@ export function ManagedServer({ server, owner, request, signedIn, addLocal, open
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [inspection, setInspection] = useState('');
+  const [login, setLogin] = useState({ user: 'ubuntu', method: 'password', keyPath: '', password: '', passphrase: '', sudoPassword: '' });
   const [output, setOutput] = useState('');
   const [selected, setSelected] = useState('');
   const [catalog, setCatalog] = useState([]);
@@ -44,7 +45,12 @@ export function ManagedServer({ server, owner, request, signedIn, addLocal, open
     setError(''); setBusy(true);
     try { await action(); await refresh(); } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
-  useEffect(() => { let live = true; request('managedList', { ref }).then(value => { if (live) setData(value); }).catch(e => { if (live) setError(e.message); }); return () => { live = false; }; }, [server.id, owner]);
+  useEffect(() => {
+    let live = true;
+    setLogin({ user: 'ubuntu', method: 'password', keyPath: '', password: '', passphrase: '', sudoPassword: '' });
+    request('managedList', { ref }).then(value => { if (live) { setData(value); setLogin({ ...value.login, password: '', passphrase: '', sudoPassword: '' }); } }).catch(e => { if (live) setError(e.message); });
+    return () => { live = false; };
+  }, [server.id, owner]);
   useEffect(() => {
     if (!selected) return;
     let live = true, timer;
@@ -64,7 +70,17 @@ export function ManagedServer({ server, owner, request, signedIn, addLocal, open
     <header><div><div className="side-label">DIRECT SSH</div><h2>Apps</h2><p>Experimental · live server validation pending. Local execution on {server.title}.</p></div><button className="nav" disabled={busy} onClick={() => perform(async () => setData(await request('managedRefresh', { ref })))}>Refresh</button></header>
     {error && <div className="notice" role="alert">{error}</div>}
     <div className="managed-columns">
-      <ManagedAccordion title="Create server" defaultOpen><button className="nav" onClick={addLocal}>Add another SSH host</button><p>Use a clean Ubuntu 24.04 or 26.04 host. Configure root SSH and verify its host key in Terminal first. Background operations require key or agent authentication. Inspection opens a terminal for login prompts when needed.</p>
+      <ManagedAccordion title="Create server" defaultOpen><button className="nav" onClick={addLocal}>Add another SSH host</button><p>Use a clean Ubuntu 24.04 or 26.04 host. Sign in as root or an Ubuntu user with sudo access. Verify the host key in Terminal first using the same host and port.</p>
+        <form onSubmit={event => { event.preventDefault(); perform(async () => { await request('managedSaveConnection', { ref, ...login }); setLogin(old => ({ ...old, password: '', passphrase: '', sudoPassword: '' })); }); }}>
+          <label>Ubuntu username<input autoComplete="username" required value={login.user} disabled={busy || activeOperation} onChange={e => setLogin({ ...login, user: e.target.value })}/></label>
+          <label>SSH login<select value={login.method} disabled={busy} onChange={e => setLogin({ ...login, method: e.target.value, password: '', passphrase: '' })}><option value="password">Username and password</option><option value="key">SSH private key</option><option value="agent">SSH agent or config</option></select></label>
+          {login.method === 'password' && <label>SSH password<input type="password" autoComplete="new-password" required value={login.password} disabled={busy} onChange={e => setLogin({ ...login, password: e.target.value })}/></label>}
+          {login.method === 'key' && <><label>Private key path<input required placeholder="/Users/you/.ssh/id_ed25519" value={login.keyPath} disabled={busy} onChange={e => setLogin({ ...login, keyPath: e.target.value })}/></label><label>Key passphrase (optional)<input type="password" autoComplete="new-password" value={login.passphrase} disabled={busy} onChange={e => setLogin({ ...login, passphrase: e.target.value })}/></label></>}
+          <label>Sudo password (optional)<input type="password" autoComplete="new-password" value={login.sudoPassword} disabled={busy} onChange={e => setLogin({ ...login, sudoPassword: e.target.value })}/></label>
+          <p className="muted">Save before inspecting or provisioning. Password login uses the SSH password for sudo unless you supply a different one. Leave sudo password blank for passwordless sudo with a key or agent. Saving replaces the previous Apps login; re-enter any required passwords. Credentials are encrypted on this device. During an operation, you can update credentials for the same SSH user to reconnect.</p>
+          {data.login?.saved && <p className="muted">Saved Apps login: {data.login.user} · {data.login.method === 'password' ? 'password' : data.login.method === 'key' ? 'SSH key' : 'SSH agent or config'}.</p>}
+          <button className="nav" disabled={busy}>Save Apps login</button>
+        </form>
         <button className="nav" disabled={busy} onClick={() => perform(async () => setInspection((await request('managedInspect', { ref })).output))}>Inspect prerequisites</button>
         {inspection && <pre className="managed-output">{inspection}</pre>}
         <label>Container manager<select value={manager} onChange={e => setManager(e.target.value)}><option value="portainer">Portainer · rootless Docker</option><option value="komodo">Komodo · system Docker</option></select></label>

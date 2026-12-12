@@ -42,6 +42,50 @@ function fixture(t, overrides = {}) {
   return { service: createManagedSSH(args), args, profile, ref, calls, respond: value => { response = value; } };
 }
 const provision = f => f.service.provision({ ref: f.ref, manager: 'portainer', managerDomain: 'apps.example.com', managerEmail: 'admin@example.com', managerPassword: 'a-strong-password' });
+test('Apps credentials persist privately, remain owner scoped and authenticate inspection and submission', async t => {
+  const f = fixture(t);
+  const auth = { user: 'ubuntu', method: 'password', password: 'ssh-secret', sudoPassword: 'sudo-secret' };
+  await f.service.saveConnection({ ref: f.ref, ...auth });
+  const list = await f.service.list({ ref: f.ref });
+  assert.deepEqual(list.login, { user: 'ubuntu', method: 'password', keyPath: '', saved: true });
+  const raw = require('node:fs').readFileSync(path.join(f.args.directory, 'inventory.json'), 'utf8');
+  assert.ok(!raw.includes('ssh-secret')); assert.ok(!raw.includes('sudo-secret'));
+  const restored = createManagedSSH(f.args);
+  await restored.inspect(f.ref);
+  assert.equal(f.calls[0].authentication.password, 'ssh-secret');
+  await restored.inspect({ ...f.ref, owner: 'other-account' });
+  assert.equal(f.calls[1].authentication, undefined);
+  await restored.provision({ ref: f.ref, manager: 'portainer', managerDomain: 'apps.example.com', managerEmail: 'admin@example.com', managerPassword: 'manager-secret' });
+  assert.equal(f.calls[2].authentication.user, 'ubuntu');
+  await restored.saveConnection({ ref: f.ref, ...auth, password: 'updated-secret' });
+  await restored.inspect(f.ref);
+  assert.equal(f.calls[3].authentication.password, 'updated-secret');
+  await restored.saveConnection({ ref: f.ref, user: 'ubuntu', method: 'agent' });
+  await restored.inspect(f.ref);
+  assert.equal(f.calls[4].authentication.method, 'agent');
+  await assert.rejects(restored.saveConnection({ ref: f.ref, ...auth, user: 'another-user' }), /active host/);
+});
+test('Apps login must be saved again after a base connection changes and password login cannot disable itself', async t => {
+  const f = fixture(t);
+  await f.service.saveConnection({ ref: f.ref, user: 'ubuntu', method: 'password', password: 'secret' });
+  await assert.rejects(f.service.provision({ ref: f.ref, services: { sshHardening: true } }), /key or agent/);
+  f.profile.host = 'changed.example';
+  await assert.rejects(f.service.inspect(f.ref), /connection changed/);
+  assert.equal((await f.service.list({ ref: f.ref })).login.saved, false);
+  assert.equal(f.calls.length, 0);
+});
+test('authentication failures surface from operation polling instead of retrying indefinitely', async t => {
+  const f = fixture(t); const op = await provision(f);
+  const restored = createManagedSSH({ ...f.args, executeSSH: async () => ({ code: 255, authenticationFailed: true }) });
+  await assert.rejects(restored.status({ ref: f.ref, operationId: op.id }), /authentication failed/);
+});
+test('submission authentication refusal is terminal and permits correcting the login', async t => {
+  const f = fixture(t, { executeSSH: async () => ({ code: 1, authenticationFailed: true }) });
+  await assert.rejects(provision(f), /authentication failed/);
+  assert.equal((await f.service.list({ ref: f.ref })).operations[0].status, 'failed');
+  assert.equal(f.service.hasActive(f.profile), false);
+  await f.service.saveConnection({ ref: f.ref, user: 'ubuntu', method: 'agent' });
+});
 test('persists an operation before submission, recovers after restart, and blocks overlapping work', async t => {
   const f = fixture(t);
   const op = await provision(f);

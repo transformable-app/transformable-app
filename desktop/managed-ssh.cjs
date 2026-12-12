@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
-const { ssh } = require('./transport.cjs');
+const { setupSSH, validateAuthentication } = require('./setup-ssh.cjs');
 const { optionalServiceStages } = require('./provisioning-services.cjs');
 const { lifecycleStages } = require('./managed-app-lifecycle.cjs');
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
@@ -158,12 +158,14 @@ function deployStages(app, spec, manager, remove = false) {
   }
   return stages;
 }
-function createManagedSSH({ directory, connection, encrypt, decrypt, approve, busy = () => false, executeSSH = ssh, inspectInteractive }) {
+function createManagedSSH({ directory, connection, encrypt, decrypt, approve, busy = () => false, executeSSH = setupSSH, inspectInteractive }) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, 'inventory.json');
   let state;
   try { state = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; state = { version: 1, servers: {}, apps: {}, operations: [] }; }
   state.backupSpecs ||= {};
+  state.setupConnections ||= {};
+  const targets = new Map(), authentication = new WeakMap();
   const inFlight = new Set();
   if (state.version !== 1) throw new Error('Unsupported managed inventory version.');
   const save = () => {
@@ -172,10 +174,24 @@ function createManagedSSH({ directory, connection, encrypt, decrypt, approve, bu
     fs.renameSync(file + '.tmp', file);
   };
   const scope = ref => JSON.stringify([ref.owner || '', ref.id]);
-  const target = ref => { if (!ref || typeof ref.id !== 'string' || typeof ref.owner !== 'string') throw new Error('Select a server and owner.'); return connection(ref.id, ref.owner); };
+  const baseTarget = ref => { if (!ref || typeof ref.id !== 'string' || typeof ref.owner !== 'string') throw new Error('Select a server and owner.'); return connection(ref.id, ref.owner); };
+  const fingerprint = profile => JSON.stringify([profile.host, profile.user, profile.port]);
+  const target = ref => {
+    const base = baseTarget(ref), saved = state.setupConnections[scope(ref)];
+    if (!saved) return base;
+    if (saved.connection !== fingerprint(base.profile)) throw new Error('SSH connection changed. Save the Apps login settings again.');
+    let cached = targets.get(scope(ref));
+    if (!cached || cached.base !== base.profile || cached.saved !== saved) {
+      const auth = validateAuthentication(JSON.parse(decrypt(saved.encrypted)));
+      cached = { base: base.profile, saved, profile: { ...base.profile, user: auth.user } };
+      authentication.set(cached.profile, auth); targets.set(scope(ref), cached);
+    }
+    return { ...base, profile: cached.profile };
+  };
   const locked = profile => state.operations.some(op => active.has(op.status) && op.host === profile.host.toLowerCase() && op.port === Number(profile.port || 22));
   async function remote(profile, command, input) {
-    const result = await executeSSH(profile, command, { input, signal: AbortSignal.timeout(40000), limit: 128 * 1024 });
+    const result = await executeSSH(profile, command, { input, authentication: authentication.get(profile), signal: AbortSignal.timeout(40000), limit: 128 * 1024 });
+    if (result.authenticationFailed) throw Object.assign(new Error('Apps SSH or sudo authentication failed. Update the Apps login settings before retrying.'), { code: 'SETUP_AUTH_FAILED' });
     if (result.code !== 0) throw new Error('SSH request failed. Check the connection and inspect the operation before retrying.');
     return result.stdout;
   }
@@ -196,24 +212,37 @@ function createManagedSSH({ directory, connection, encrypt, decrypt, approve, bu
       try {
         await remote(profile, 'bash -s', `set -euo pipefail\numask 077\ntest "$(id -u)" = 0\ninstall -d -m 0711 ${root}\ninstall -d -m 0700 ${root}/runs ${dir}\ninstall -d -m 0755 ${root}/apps\n` + `echo "TD_SSH_PORT=$(printf '%s' "\${SSH_CONNECTION:-}" | awk '{print $4}')" > ${dir}/connection.env\n` + writeRemote(`${dir}/run.sh`, source, '700') + writeRemote(`/etc/systemd/system/${unit}`, unitSource, '600') + `systemctl daemon-reload\nsystemctl enable ${unit}\nsystemctl start --no-block ${unit}\n`);
         op.status = 'running';
-      } catch { op.status = 'reconnecting'; }
+      } catch (error) { op.status = error.code === 'SETUP_AUTH_FAILED' ? 'failed' : 'reconnecting'; if (error.code === 'SETUP_AUTH_FAILED') { save(); throw error; } }
       save(); return { id };
     } finally { inFlight.delete(scope(ref)); }
   }
   return {
     hasActive: (profile) => locked(profile),
+    async saveConnection({ ref, ...input }) {
+      const { profile } = baseTarget(ref);
+      const auth = validateAuthentication(input);
+      const previous = state.setupConnections[scope(ref)];
+      const before = previous && previous.connection === fingerprint(profile) ? JSON.parse(decrypt(previous.encrypted)) : null;
+      const sameIdentity = before && before.user === auth.user;
+      if ((locked(profile) && !sameIdentity) || busy(profile) || inFlight.has(scope(ref))) throw new Error('Finish active host operations before changing the Apps login identity. Passwords for the same saved login can be updated to reconnect.');
+      state.setupConnections[scope(ref)] = { connection: fingerprint(profile), encrypted: encrypt(JSON.stringify(auth)) };
+      try { save(); } catch (error) { if (previous) state.setupConnections[scope(ref)] = previous; else delete state.setupConnections[scope(ref)]; throw error; }
+      targets.delete(scope(ref));
+      return { user: auth.user, method: auth.method, keyPath: auth.keyPath || '', saved: true };
+    },
     async inspect(ref) {
       const { profile } = target(ref);
       let result;
-      try { result = await executeSSH(profile, 'bash -s', { input: inspectionScript, signal: AbortSignal.timeout(40000), limit: 128 * 1024 }); }
+      try { result = await executeSSH(profile, 'bash -s', { input: inspectionScript, authentication: authentication.get(profile), signal: AbortSignal.timeout(40000), limit: 128 * 1024 }); }
       catch (error) { throw new Error(error.name === 'TimeoutError' || error.name === 'AbortError' ? 'SSH inspection timed out. Check the host connection in Terminal.' : 'Could not start SSH inspection: ' + error.message); }
       if (result.code !== 0) {
-        if (result.code === 255 && /permission denied|authentication failed/i.test(result.stderr || '') && inspectInteractive) return inspectInteractive(ref, inspectionScript);
+        if (!authentication.has(profile) && result.code === 255 && /permission denied|authentication failed/i.test(result.stderr || '') && inspectInteractive) return inspectInteractive(ref, inspectionScript);
         throw inspectionError(result);
       }
       return { output: result.stdout + (result.stderr ? '\n' + result.stderr : '') };
     },
     async provision({ ref, manager, managerDomain, managerEmail, managerPassword, services = {} }) {
+      if (services.sshHardening && authentication.get(target(ref).profile)?.method === 'password') throw new Error('Save and verify SSH key or agent login before disabling password SSH.');
       const existing = state.servers[scope(ref)];
       if (existing && existing.manager !== manager) throw new Error('Automatic container-manager conversion is not supported.');
       const servicesPlan = optionalServiceStages(services, target(ref).profile.port);
@@ -264,8 +293,9 @@ volumes:
       return result;
     },
     async list({ ref }) {
-      target(ref);
-      return { server: state.servers[scope(ref)] || null, apps: Object.values(state.apps).filter(a => scope(a.ref) === scope(ref)).map(({ encryptedSpec, pendingSpec, ...app }) => app), operations: state.operations.filter(o => scope(o.ref) === scope(ref)).map(({ encryptedRedactions, encryptedSecrets, connection, ...op }) => op) };
+      const { profile } = baseTarget(ref), saved = state.setupConnections[scope(ref)];
+      const auth = saved && saved.connection === fingerprint(profile) ? JSON.parse(decrypt(saved.encrypted)) : null;
+      return { login: auth ? { user: auth.user, method: auth.method, keyPath: auth.keyPath || '', saved: true } : { user: profile.user || 'ubuntu', method: 'agent', keyPath: '', saved: false }, server: state.servers[scope(ref)] || null, apps: Object.values(state.apps).filter(a => scope(a.ref) === scope(ref)).map(({ encryptedSpec, pendingSpec, ...app }) => app), operations: state.operations.filter(o => scope(o.ref) === scope(ref)).map(({ encryptedRedactions, encryptedSecrets, connection, ...op }) => op) };
     },
     async install({ ref, ...input }) {
       const spec = appSpec(input), server = state.servers[scope(ref)];
@@ -282,6 +312,7 @@ volumes:
       return this.list({ ref });
     },
     async services({ ref, services }) {
+      if (services.sshHardening && authentication.get(target(ref).profile)?.method === 'password') throw new Error('Save and verify SSH key or agent login before disabling password SSH.');
       const server = state.servers[scope(ref)];
       if (!server) throw new Error('Provision this host first.');
       const plan = optionalServiceStages(services, target(ref).profile.port);
@@ -407,7 +438,7 @@ fi
 printf '%s\n' "$status"
 cat ${dir}/phase 2>/dev/null || echo Waiting
 tail -c 60000 ${dir}/output.log 2>/dev/null || true`); }
-      catch { return { status: op.status, phase: 'Waiting for SSH reconnection', output: '' }; }
+      catch (error) { if (error.code === 'SETUP_AUTH_FAILED') throw error; return { status: op.status, phase: 'Waiting for SSH reconnection', output: '' }; }
       const [status, phase, ...lines] = result.split('\n');
       if (['running', 'succeeded', 'failed', 'blocked', 'canceled', 'interrupted'].includes(status)) op.status = status === 'running' && op.status === 'cancel_requested' ? 'cancel_requested' : status;
       op.phase = phase;

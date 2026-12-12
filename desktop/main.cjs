@@ -999,6 +999,7 @@ const actions = {
     return result;
   },
   managedInspect: payload => managedSSH.inspect(payload.ref),
+  managedSaveConnection: payload => managedSSH.saveConnection(payload),
   managedList: payload => managedSSH.list(payload),
   managedRefresh: payload => managedSSH.refresh(payload),
   managedServices: payload => managedSSH.services(payload),
