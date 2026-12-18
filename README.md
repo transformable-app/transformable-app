@@ -87,6 +87,8 @@ Background operations require a trusted host key and authentication without prom
 
 **New session** opens another connection to the same server. Each group shows up to four sessions.
 
+**Fill sudo in all** submits each server’s saved password only to terminals waiting at a sudo prompt. The count shows eligible sessions. **Close all** asks for confirmation before closing every open desktop terminal. Both actions include hidden groups, other servers, and Fleet runs.
+
 ### Files
 
 The **Files** view has separate local and remote panes. Each pane has its own folder navigation and file selection.

@@ -33,6 +33,7 @@ main{min-width:0;display:flex;flex-direction:column;overflow:hidden}header{heigh
 .compact-chat .composer textarea{min-height:38px;font-size:13px}
 .compact-chat .messages{padding:12px 0;gap:14px;font-size:13px}
 .terminal-controls{display:flex;align-items:center;gap:8px;flex:none;padding:6px 10px;border-bottom:1px solid var(--line)}
+.terminal-controls > button{flex:none;white-space:nowrap}
 .terminal-group-tabs{min-width:0;overflow:auto}
 .new-terminal{flex:none;margin-left:auto}
 .terminal-group-tabs .tab{flex:none;white-space:nowrap}

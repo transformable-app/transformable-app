@@ -84,6 +84,7 @@ function App() {
     ['queued', 'streaming', 'awaiting_approval'].includes(chat.generation?.status)).map(chat => [chat.id, true])) };
   const [deltas, setDeltas] = useState({});
   const [sessions, setSessions] = useState([]);
+  const [terminalAction, setTerminalAction] = useState('');
   const [sshConnections, setSSHConnections] = useState([]);
   const [sftpConnection, setSFTPConnection] = useState(null);
   const sshStatus = (id, scopeOwner = owner) => {
@@ -235,6 +236,10 @@ function App() {
       if (event.type === 'scripts') setScripts(event.scripts);
       if (event.type === 'scriptReview') setScriptReviews(old => [...old, event]);
       if (event.type === 'scriptReviewClosed') setScriptReviews(old => old.filter(review => review.id !== event.id));
+      if (event.type === 'terminalSudoPrompt') {
+        setSessions(old => old.map(item => item.terminalId === event.terminalId
+          ? { ...item, sudoPrompt: event.prompt } : item));
+      }
       if (event.type === 'scriptTerminal') {
         setSessions(old => [...old, event]);
         if (!event.remote && (!event.runId || !openedFleetRuns.current.has(event.runId))) {
@@ -471,6 +476,27 @@ function App() {
       }
     }
   }
+  function hasSavedSudo(item) {
+    const profile = isLocalId(item.serverId) || (item.owner ?? owner) === owner
+      ? profiles[item.serverId] : fleetProfiles[JSON.stringify([item.owner, item.serverId])];
+    return profile?.hasSudoPassword;
+  }
+  const waitingForSudo = sessions.filter(item => item.sudoPrompt && hasSavedSudo(item));
+  async function actOnTerminals(action) {
+    const closing = action === 'terminalClose';
+    const targets = closing ? sessions : waitingForSudo;
+    if (terminalAction || !targets.length) return;
+    if (closing && !window.confirm(`Close all open terminals (${targets.length}) across all servers and Fleet runs? Running commands may be interrupted.`)) return;
+    setTerminalAction(action);
+    try {
+      const results = await Promise.allSettled(targets.map(async ({ terminalId, sudoPrompt }) =>
+        request(action, closing ? { terminalId } : { terminalId, prompt: sudoPrompt })));
+      const succeeded = new Set(targets.filter((_, i) => results[i].status === 'fulfilled').map(item => item.terminalId));
+      if (closing) setSessions(old => old.filter(item => !succeeded.has(item.terminalId)));
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) showError(new Error(`${targets.length - succeeded.size} of ${targets.length} terminal actions failed. ${failure.reason.message}`));
+    } finally { setTerminalAction(''); }
+  }
   function closeTerminal(item) {
     const { terminalId } = item;
     if (terminalId === selectedTerminal) {
@@ -682,7 +708,7 @@ function App() {
             {configured ? 'Connect to ' + server.title : 'Set up SSH'}
           </button>}
       </div>}
-      {(terminalGroup.pages.length > 1 || (inServerTerminal && serverTerminals.length > 0)) &&
+      {(inFleetTerminal || inServerTerminal) && sessions.length > 0 &&
         <div className="terminal-controls">
           {terminalGroup.pages.length > 1 && <nav className="terminal-group-tabs" aria-label="Terminal groups">
             {terminalGroup.pages.map((page, index) => {
@@ -694,7 +720,12 @@ function App() {
               </button>;
             })}
           </nav>}
-          {inServerTerminal && <button type="button" className="nav new-terminal" disabled={openingTerminals[project]}
+          <button type="button" className="nav" disabled={!!terminalAction || !waitingForSudo.length}
+            title="Use each server’s saved password at active sudo prompts across all servers and Fleet runs"
+            onClick={() => actOnTerminals('terminalFillSudo')}>Fill sudo in all ({waitingForSudo.length})</button>
+          <button type="button" className="nav" disabled={!!terminalAction}
+            onClick={() => actOnTerminals('terminalClose')}>Close all ({sessions.length})</button>
+          {inServerTerminal && hasServerTerminals && <button type="button" className="nav new-terminal" disabled={openingTerminals[project]}
             onClick={() => startServerTerminal(project)}>
             <Plus size={15}/>{openingTerminals[project] ? 'Connecting…' : 'New session'}
           </button>}
@@ -708,8 +739,7 @@ function App() {
             label={inFleetTerminal ? title : name || 'SSH ' + number}
             visible={terminalGroup.panes.includes(item)} autoFocus={terminalId === selectedTerminal}
             rebootRequired={terminalReboots[terminalId] === true}
-            hasSudoPassword={(isLocalId(item.serverId) || (item.owner ?? owner) === owner ? profiles[item.serverId]
-              : fleetProfiles[JSON.stringify([item.owner, item.serverId])])?.hasSudoPassword} showError={showError}
+            hasSudoPassword={hasSavedSudo(item)} sudoPrompt={item.sudoPrompt} bulkBusy={!!terminalAction} showError={showError}
             hasChat={Boolean(terminalChat)} newChat={() => newTerminalChat(item)}
             chat={terminalChat && <Chat key={terminalChat.id} compact thread={terminalChat}
               server={isLocalId(item.serverId) || (item.owner ?? owner) === owner ? servers.find(server => server.id === item.serverId)
@@ -1311,12 +1341,11 @@ function copyBufferText(buffer, cols) {
   return parts.join('').replace(/\n+$/, '');
 }
 
-function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, rebootRequired, hasSudoPassword, showError, hasChat, newChat, chat }) {
+function TerminalView({ sudoPrompt, bulkBusy, terminalId, serverId, visible, close, label, autoFocus, rebootRequired, hasSudoPassword, showError, hasChat, newChat, chat }) {
   const terminalTheme = useContext(TerminalThemeContext);
   const host = useRef(null);
   const instance = useRef(null);
   const highlighting = useRef(null);
-  const [sudoPrompt, setSudoPrompt] = useState(null);
   const [fillingSudo, setFillingSudo] = useState(false);
   const [rebooting, setRebooting] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -1337,7 +1366,6 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
     const stop = bridge.subscribe(event => {
       if (event.terminalId !== terminalId) return;
       if (event.type === 'terminal') terminal.write(event.data);
-      if (event.type === 'terminalSudoPrompt') setSudoPrompt(event.prompt);
     });
     request('terminalReady', { terminalId }).catch(() => {});
     return () => {
@@ -1400,7 +1428,7 @@ function TerminalView({ terminalId, serverId, visible, close, label, autoFocus, 
       {rebootRequired && <span className="terminal-reboot-status" role="status">Reboot required</span>}
       <div className="terminal-actions">
         <TerminalAction label="Fill sudo password" onClick={fillSudo}
-          disabled={!sudoPrompt || !hasSudoPassword || fillingSudo}
+          disabled={!sudoPrompt || !hasSudoPassword || fillingSudo || bulkBusy}
           title={!hasSudoPassword ? 'Fill sudo password (save a password in server settings)' :
             sudoPrompt ? undefined : 'Fill sudo password (waiting for a sudo prompt)'}>
           <KeyRound size={16}/>
