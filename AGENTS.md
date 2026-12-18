@@ -2,11 +2,9 @@
 
 Read `README.md` and the relevant documentation in `docs/` before implementation.
 
-## Gemini CLI
+## Planning and delegation
 
-Use Gemini CLI for planning before substantive implementation and for review before handoff.
-Follow [GEMINI.md](GEMINI.md) for commands, project context, and failure reporting.
-Keep planning and review in read-only plan mode.
+Plan the work first. To keep costs down, delegate routine implementation tasks such as creating and editing files to Luna 6 subagents. Give each subagent a clear scope and acceptance criteria. The lead model reviews the changes and verifies the result before handoff.
 
 ## Project conventions
 
