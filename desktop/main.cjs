@@ -505,7 +505,26 @@ async function executeSavedScript(script, { item, profile, owner: targetOwner = 
   }
   if (script.id === rebootScript.id) {
     run?.onProgress({ status: 'Running' });
-    const result = await reboot(profile, script.source, signal, run?.onProgress);
+    let requestOutput = '';
+    const result = await reboot(profile, script.source, signal, run?.onProgress, async source => {
+      validate();
+      run?.onProgress({ status: 'Requesting reboot in terminal' });
+      const terminal = startRunTerminal(item, source, script.name, { chatId, ...run, owner: targetOwner,
+        allowSavedSudo: Boolean(run?.remote), onOutput(data) {
+          requestOutput = (requestOutput + data).slice(-8000);
+          run?.onOutput?.(data);
+        } });
+      const close = () => actions.terminalClose({ terminalId: terminal.terminalId });
+      signal.addEventListener('abort', close, { once: true });
+      try {
+        const completion = await terminal.completion;
+        signal.throwIfAborted();
+        return { ...completion, output: requestOutput };
+      } finally {
+        signal.removeEventListener('abort', close);
+        if (run?.remote && !signal.aborted) close();
+      }
+    }, validate);
     if (!run?.remote && (result.status === 'Reboot verified' || result.status === 'Rebooted with failed service checks')) {
       try {
         validate();
@@ -1673,35 +1692,22 @@ const actions = {
       (typeof preflightEnabled === 'boolean' ? preflightEnabled : plan.defaultEnabled));
     const signal = AbortSignal.timeout(180000);
     const approved = await reviewScript('Run ' + script.name + ' on ' + targets.length + ' server' +
-      (targets.length === 1 ? '?' : 's?'), script.source, signal,
+      (targets.length === 1 ? '?' : isReboot ? 's in parallel?' : 's?'), script.source, signal,
       { targets: names, terminalOnly: !isReboot,
         preflight: plan && { mode: plan.mode, description: plan.description, enabled } });
     if (!approved) return false;
-    const concurrent = isReboot ? 1 : targets.length;
-    let next = 0;
-    await Promise.all(Array.from({ length: Math.min(concurrent, targets.length) }, async () => {
-      while (next < targets.length) {
-        const target = targets[next++];
-        const serverId = target.item.id;
-        const emit = details => publish('scriptRunRow', { runId, serverId,
-          targetKey: refs ? fleetKey(serverId, target.owner) : serverId, ...details });
-        let result;
-        try {
-          result = await runSavedScript(script, target, includeAccount, AbortSignal.timeout(enabled ? 180000 : 155000),
-            { preflight: enabled ? plan : null, run: { runId, onProgress: emit } });
-        } catch (error) {
-          result = { status: error.name === 'AbortError' || error.name === 'TimeoutError' ? 'Timed out' : 'Failed', output: error.message };
-        }
-        emit(result);
-        if (isReboot && result.status !== 'Reboot verified') {
-          for (const pending of targets.slice(next)) {
-            publish('scriptRunRow', { runId, serverId: pending.item.id,
-              targetKey: refs ? fleetKey(pending.item.id, pending.owner) : pending.item.id,
-              status: 'Skipped', output: 'A previous server did not pass reboot verification.' });
-          }
-          return;
-        }
+    await Promise.all(targets.map(async target => {
+      const serverId = target.item.id;
+      const emit = details => publish('scriptRunRow', { runId, serverId,
+        targetKey: refs ? fleetKey(serverId, target.owner) : serverId, ...details });
+      let result;
+      try {
+        result = await runSavedScript(script, target, includeAccount, AbortSignal.timeout(enabled ? 180000 : 155000),
+          { preflight: enabled ? plan : null, run: { runId, onProgress: emit } });
+      } catch (error) {
+        result = { status: error.name === 'AbortError' || error.name === 'TimeoutError' ? 'Timed out' : 'Failed', output: error.message };
       }
+      emit(result);
     }));
     return true;
   },

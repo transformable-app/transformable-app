@@ -9,7 +9,11 @@ const { scriptVersion } = require('./remote-control.cjs');
 function harness() {
   const mainPath = path.join(__dirname, 'main.cjs');
   const localRequire = createRequire(mainPath);
-  const controls = { started: [], closed: [], claimed: false, preflight: async () => null,
+  const controls = { started: [], closed: [], claimed: false, preflightCalls: 0, preflight: async () => {
+    controls.preflightCalls++;
+    return null;
+  },
+    reboot: async (profile, source, signal, progress, request) => request('prepared request'),
     output: 'output', completion: { exitCode: 0 }, processMonitors: [] };
   const context = vm.createContext({
     Buffer, URL, AbortSignal, console, process, setTimeout, clearTimeout, __dirname, controls,
@@ -17,6 +21,7 @@ function harness() {
       if (name === 'electron') return { app: { setPath() {}, getPath: () => '/tmp', setName() {},
         requestSingleInstanceLock: () => false, quit() {}, on() {} } };
       if (name === './script-preflight.cjs') return { checkScriptPreflight: (...args) => controls.preflight(...args) };
+      if (name === './reboot.cjs') return { reboot: (...args) => controls.reboot(...args) };
       if (name === './process-monitor.cjs') return { startProcessMonitor: (profile, emit) => {
         const monitor = { profile, emit, stopped: false };
         controls.processMonitors.push(monitor);
@@ -44,6 +49,7 @@ function harness() {
     actions.terminalClose = ({terminalId}) => controls.closed.push(terminalId);
     globalThis.harness = { actions, remoteCatalog, state, runSavedScript, connection, startRemoteProcessMonitor,
       script: () => scripts(true, 'one').find(item => item.name === 'system-update-check.sh'),
+      rebootScript: () => scripts(true, 'one').find(item => item.name === 'reboot-with-post-checks.sh'),
       batchActive(value) { activeBatch = value; } };
   `, context, { filename: mainPath });
   return { ...context.harness, controls };
@@ -86,6 +92,22 @@ test('desktop scripts retain their terminal and do not enable automatic sudo ent
     { scriptOwner: 'one', run: { runId: 'desktop', onProgress() {} } });
   assert.equal(app.controls.started[0].options.allowSavedSudo, false);
   assert.deepEqual(app.controls.closed, []);
+});
+
+test('built-in reboot skips generic preflight and starts its request in the interactive terminal', async () => {
+  const app = harness();
+  const script = app.rebootScript();
+  app.controls.reboot = async (profile, source, signal, progress, request) => {
+    await request('prepared request');
+    return { status: 'Reboot request failed', output: 'sudo denied' };
+  };
+  const result = await app.runSavedScript(script, app.connection('1', 'one'), true, new AbortController().signal,
+    { scriptOwner: 'one', run: { runId: 'desktop-reboot', onProgress() {} } });
+  assert.equal(result.status, 'Reboot request failed');
+  assert.equal(app.controls.preflightCalls, 0);
+  assert.equal(app.controls.started.length, 1);
+  assert.equal(app.controls.started[0].source, 'prepared request');
+  assert.equal(app.controls.started[0].options.allowSavedSudo, false);
 });
 
 test('mobile runner enforces required preflight and rechecks grants after preflight', async () => {

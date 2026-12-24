@@ -32,9 +32,7 @@ function scriptPreflight(script) {
   if (script.id === updateScripts.upgrade.id) {
     return { mode: 'required', description: 'Check Ubuntu version, disk space, and package health. Package updates can run with a pending reboot.', probe: preflight };
   }
-  if (script.id === rebootScript.id) {
-    return { mode: 'required', description: 'Check the current boot ID and configured services before rebooting.' };
-  }
+  if (script.id === rebootScript.id) return null;
   const distUpgrade = bundledSource('dist-upgrade.sh');
   if (script.source === distUpgrade) {
     return {

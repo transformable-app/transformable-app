@@ -123,6 +123,8 @@ The script library includes Ubuntu preflight and upgrade scripts, plus maintenan
 
 Some scripts require preflight checks. The run review shows the script source and applicable preflight options before execution.
 
+**Reboot with post-checks** reads the current boot ID and checks that the configured systemd units are loaded before scheduling a reboot. If sudo needs a password, enter it in the SSH terminal. Fleet runs open SSH terminals in parallel. Each server can reboot as soon as it authenticates. The run waits for every server to report a new boot ID and active services or return a failure or timeout.
+
 Test update scripts on disposable Ubuntu hosts before use on production servers.
 
 ### Database dumps

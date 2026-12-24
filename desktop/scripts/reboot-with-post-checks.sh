@@ -1,7 +1,7 @@
 #!/bin/sh
 # Select systemd units that must be active after the host reboots.
 # Add the services expected on this server to the list below.
-# The SSH account needs noninteractive permission to schedule the reboot.
+# If sudo asks for a password, enter it in the SSH terminal.
 services='ssh.service'
 
 set -eu
@@ -25,7 +25,7 @@ case $mode in
         exit 2
       fi
     fi
-    if [ "$(id -u)" -ne 0 ]; then set -- sudo -n; else set --; fi
+    if [ "$(id -u)" -ne 0 ]; then set -- sudo; else set --; fi
     # Delay the reboot just long enough for SSH to return the scheduling result.
     "$@" /usr/bin/systemd-run --unit=transformable-reboot --on-active=8s \
       --timer-property=AccuracySec=1s /usr/bin/systemctl reboot

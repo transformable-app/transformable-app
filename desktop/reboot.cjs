@@ -6,20 +6,20 @@ const bootIdOnly = new RegExp('^' + bootIdPattern + '$');
 const rebootedBootId = new RegExp('^New boot ID: (' + bootIdPattern + ')$', 'm');
 const activeTargets = new Set();
 
-async function reboot(profile, source, signal, onProgress) {
+async function reboot(profile, source, signal, onProgress, requestInTerminal, validate = () => {}) {
   const key = profile.host.toLowerCase() + ':' + (profile.port || 22);
   if (activeTargets.has(key)) {
     return { status: 'Reboot already in progress', output: 'Another run is using this SSH target.' };
   }
   activeTargets.add(key);
   try {
-    return await runReboot(profile, source, signal, onProgress);
+    return await runReboot(profile, source, signal, onProgress, requestInTerminal, validate);
   } finally {
     activeTargets.delete(key);
   }
 }
 
-async function runReboot(profile, source, signal, onProgress = () => {}) {
+async function runReboot(profile, source, signal, onProgress = () => {}, requestInTerminal, validate = () => {}) {
   const run = (command, input, seconds) => ssh(profile, command, {
     input, signal: AbortSignal.any([signal, AbortSignal.timeout(seconds * 1000)]), limit: 8000
   });
@@ -32,14 +32,16 @@ async function runReboot(profile, source, signal, onProgress = () => {}) {
 
   let requestOutput;
   try {
-    const request = await run('sh -s -- request ' + bootId, source, 25);
-    requestOutput = output(request);
-    if (request.code !== 0 && request.code !== 255 && request.code !== null) {
+    validate();
+    const request = await requestInTerminal('set -- request ' + bootId + '\n' + source);
+    requestOutput = request.output || '';
+    if (request.disconnected) {
+      requestOutput += '\nSSH disconnected during the request. Checking the boot ID.';
+    } else if (request.exitCode !== 0) {
       return { status: 'Reboot request failed', output: requestOutput };
     }
-    if (request.code !== 0) requestOutput += '\nSSH disconnected during the request. Checking the boot ID.';
   } catch (error) {
-    requestOutput = 'Reboot request did not return a result. ' + error.message;
+    return { status: 'Reboot request failed', output: error.message };
   }
 
   onProgress({ status: 'Waiting for reboot and services', output: requestOutput });
@@ -47,8 +49,9 @@ async function runReboot(profile, source, signal, onProgress = () => {}) {
   let postChecks;
   let diagnostic = '';
   while (!signal.aborted && Date.now() < deadline) {
+    validate();
+    await delay(4000, undefined, { signal });
     try {
-      await delay(4000, undefined, { signal });
       const check = await run('sh -s -- verify ' + bootId, source, 10);
       const newBootId = check.stdout.match(rebootedBootId)?.[1];
       if (newBootId && newBootId !== bootId) {

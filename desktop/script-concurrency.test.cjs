@@ -7,9 +7,10 @@ const { createRequire } = require('node:module');
 const updates = require('./updates.cjs');
 
 // Run the desktop actions with deferred terminal completions and no SSH or disk writes.
-function harness(count = 5, { scriptName = 'system-update-check.sh', preflightFailure = null } = {}) {
+function harness(count = 5, { scriptName = 'system-update-check.sh', preflightFailure = null, rebootRunner } = {}) {
   const started = [];
   const probes = [];
+  const rebootCalls = [];
   const targets = Array.from({ length: count }, (_, index) => ({
     item: { id: 'local:' + index, title: 'Server ' + index },
     profile: { host: 'server-' + index + '.example' }
@@ -21,7 +22,7 @@ function harness(count = 5, { scriptName = 'system-update-check.sh', preflightFa
     start(item) {
       let finish;
       const completion = new Promise(resolve => { finish = resolve; });
-      started.push({ id: item.id, finish: () => finish({ exitCode: 0 }) });
+      started.push({ id: item.id, finish: result => finish(result || { exitCode: 0 }) });
       return { terminalId: item.id, completion };
     },
     require(name) {
@@ -37,6 +38,12 @@ function harness(count = 5, { scriptName = 'system-update-check.sh', preflightFa
           return preflightFailure;
         }
       };
+      if (name === './reboot.cjs' && rebootRunner) return {
+        reboot: async (profile, source, signal, onProgress, requestInTerminal, validate) => {
+          rebootCalls.push(profile.host);
+          return rebootRunner(profile, source, signal, onProgress, requestInTerminal, validate);
+        }
+      };
       return localRequire(name);
     }
   });
@@ -45,10 +52,11 @@ function harness(count = 5, { scriptName = 'system-update-check.sh', preflightFa
     connection = id => targets.find(target => target.item.id === id);
     reviewScript = async () => true;
     startRunTerminal = start;
+    startTerminal = () => ({ terminalId: 'mock-follow-up' });
     save = () => {};
     globalThis.harness = { actions, runSavedScript, script: scripts().find(script => script.name === scriptName) };
   `, context, { filename: mainPath });
-  return { ...context.harness, started, probes, targets, ids: targets.map(target => target.item.id) };
+  return { ...context.harness, started, probes, rebootCalls, targets, ids: targets.map(target => target.item.id) };
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -98,6 +106,41 @@ test('Fleet Scripts opens all four selected terminals before any script complete
   await tick();
   assert.equal(started.length, 4);
   started.forEach(item => item.finish());
+  assert.equal(await run, true);
+});
+
+test('Fleet reboot requests open concurrently, a failed request does not skip peers, and the run waits for every confirmation', async () => {
+  const confirmations = [];
+  const { actions, script, ids, started, rebootCalls } = harness(4, {
+    scriptName: 'reboot-with-post-checks.sh',
+    rebootRunner: async (profile, source, signal, onProgress, requestInTerminal) => {
+      const request = await requestInTerminal(source);
+      if (request.exitCode !== 0) return { status: 'Reboot request failed', output: 'sudo denied' };
+      await new Promise(resolve => confirmations.push(resolve));
+      return { status: 'Reboot verified', output: '' };
+    }
+  });
+  const run = actions.runScripts({ ...script, serverIds: ids, runId: 'reboot-fleet-test', fleet: true });
+  await tick();
+  assert.deepEqual(rebootCalls, ids.map((_, index) => 'server-' + index + '.example'));
+  assert.deepEqual(started.map(item => item.id), ids);
+
+  started[0].finish({ exitCode: 1 });
+  await tick();
+  assert.equal(started.length, ids.length);
+  let settled = false;
+  run.then(() => { settled = true; });
+  await tick();
+  assert.equal(settled, false);
+
+  started.slice(1).forEach(item => item.finish());
+  await tick();
+  assert.equal(confirmations.length, 3);
+  confirmations[2]();
+  confirmations[0]();
+  await tick();
+  assert.equal(settled, false);
+  confirmations[1]();
   assert.equal(await run, true);
 });
 
